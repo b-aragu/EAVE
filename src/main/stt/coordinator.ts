@@ -5,6 +5,7 @@ import {
   STT_DEFAULT_MODELS,
   STT_MODEL_SUGGESTIONS,
   type ApiKeyProvider,
+  type AttributionConfidence,
   type CloudSttProviderId,
   type SttErrorCategory,
   type SttProviderId,
@@ -263,28 +264,127 @@ export interface CloudSttExecutionDeps {
 
 const DEFAULT_STT_TIMEOUT_MS = 20_000;
 
-function extractCloudTranscript(provider: CloudSttProviderId, payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
+interface ExtractedCloudTranscriptMeta {
+  text: string;
+  detectedLanguage?: string;
+  noSpeechProb?: number;
+  avgLogprob?: number;
+  compressionRatio?: number;
+  confidence?: AttributionConfidence;
+}
+
+function extractCloudTranscriptMeta(
+  provider: CloudSttProviderId,
+  payload: unknown,
+): ExtractedCloudTranscriptMeta {
+  if (!payload || typeof payload !== "object") return { text: "" };
   if (provider === "deepgram") {
     const dg = payload as {
-      results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown }> }> };
+      results?: {
+        channels?: Array<{
+          detected_language?: unknown;
+          alternatives?: Array<{ transcript?: unknown; confidence?: unknown }>;
+        }>;
+      };
     };
-    const transcript = dg.results?.channels?.[0]?.alternatives?.[0]?.transcript;
-    return typeof transcript === "string" ? transcript.trim() : "";
+    const ch = dg.results?.channels?.[0];
+    const alt = ch?.alternatives?.[0];
+    const transcript = alt?.transcript;
+    const rawConf = typeof alt?.confidence === "number" ? alt.confidence : undefined;
+    const confidence: AttributionConfidence | undefined =
+      rawConf !== undefined
+        ? rawConf >= 0.8
+          ? "high"
+          : rawConf >= 0.5
+            ? "medium"
+            : "low"
+        : undefined;
+    return {
+      text: typeof transcript === "string" ? transcript.trim() : "",
+      ...(typeof ch?.detected_language === "string" ? { detectedLanguage: ch.detected_language } : {}),
+      ...(confidence ? { confidence } : {}),
+    };
   }
   if (provider === "gemini") {
     const gem = payload as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
     };
     const parts = gem.candidates?.[0]?.content?.parts;
-    if (!Array.isArray(parts)) return "";
-    return parts
-      .map((p) => (typeof p?.text === "string" ? p.text : ""))
-      .join("")
-      .trim();
+    if (!Array.isArray(parts)) return { text: "" };
+    return {
+      text: parts
+        .map((p) => (typeof p?.text === "string" ? p.text : ""))
+        .join("")
+        .trim(),
+    };
   }
-  const openaiLike = payload as { text?: unknown };
-  return typeof openaiLike.text === "string" ? openaiLike.text.trim() : "";
+
+  const openaiLike = payload as {
+    text?: unknown;
+    language?: unknown;
+    segments?: Array<{
+      no_speech_prob?: unknown;
+      avg_logprob?: unknown;
+      compression_ratio?: unknown;
+    }>;
+  };
+  const text = typeof openaiLike.text === "string" ? openaiLike.text.trim() : "";
+  const detectedLanguage =
+    typeof openaiLike.language === "string" && openaiLike.language.trim()
+      ? openaiLike.language.trim()
+      : undefined;
+
+  let noSpeechProb: number | undefined;
+  let avgLogprob: number | undefined;
+  let compressionRatio: number | undefined;
+  if (Array.isArray(openaiLike.segments) && openaiLike.segments.length > 0) {
+    let nspMax = -1;
+    let lpSum = 0;
+    let lpCount = 0;
+    let crMax = -1;
+    for (const seg of openaiLike.segments) {
+      if (typeof seg?.no_speech_prob === "number" && Number.isFinite(seg.no_speech_prob)) {
+        if (seg.no_speech_prob > nspMax) nspMax = seg.no_speech_prob;
+      }
+      if (typeof seg?.avg_logprob === "number" && Number.isFinite(seg.avg_logprob)) {
+        lpSum += seg.avg_logprob;
+        lpCount += 1;
+      }
+      if (typeof seg?.compression_ratio === "number" && Number.isFinite(seg.compression_ratio)) {
+        if (seg.compression_ratio > crMax) crMax = seg.compression_ratio;
+      }
+    }
+    if (nspMax >= 0) noSpeechProb = Number(nspMax.toFixed(3));
+    if (lpCount > 0) avgLogprob = Number((lpSum / lpCount).toFixed(3));
+    if (crMax >= 0) compressionRatio = Number(crMax.toFixed(3));
+  }
+
+  let confidence: AttributionConfidence | undefined;
+  if (noSpeechProb !== undefined || avgLogprob !== undefined || compressionRatio !== undefined) {
+    if (
+      (noSpeechProb !== undefined && noSpeechProb >= 0.72) ||
+      (avgLogprob !== undefined && avgLogprob <= -1.0) ||
+      (compressionRatio !== undefined && compressionRatio >= 2.5)
+    ) {
+      confidence = "low";
+    } else if (
+      (noSpeechProb !== undefined && noSpeechProb >= 0.4) ||
+      (avgLogprob !== undefined && avgLogprob <= -0.6)
+    ) {
+      confidence = "medium";
+    } else {
+      confidence = "high";
+    }
+  }
+
+  return {
+    text,
+    ...(detectedLanguage ? { detectedLanguage } : {}),
+    ...(noSpeechProb !== undefined ? { noSpeechProb } : {}),
+    ...(avgLogprob !== undefined ? { avgLogprob } : {}),
+    ...(compressionRatio !== undefined ? { compressionRatio } : {}),
+    ...(confidence ? { confidence } : {}),
+  };
 }
 
 function buildCloudFetchInit(
@@ -374,7 +474,9 @@ function buildCloudFetchInit(
   const form = new FormData();
   form.append("file", new Blob([req.wav], { type: "audio/wav" }), "audio.wav");
   form.append("model", model);
-  form.append("response_format", "json");
+  // Groq supports verbose_json at zero extra latency to expose no_speech_prob, avg_logprob,
+  // compression_ratio, and detected language for real-world noise filtering.
+  form.append("response_format", provider === "groq" ? "verbose_json" : "json");
   if (lang && lang !== "auto") {
     const iso = lang.split(/[-_]/)[0]?.toLowerCase();
     if (iso && iso.length >= 2 && iso.length <= 3) form.append("language", iso);
@@ -526,22 +628,29 @@ export async function executeCloudSttRequest(
     if (callerSignal?.aborted) {
       return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
     }
-    let text = "";
+    let extracted: ExtractedCloudTranscriptMeta = { text: "" };
     try {
       const data: unknown = JSON.parse(rawBody);
-      text = extractCloudTranscript(req.provider, data);
+      extracted = extractCloudTranscriptMeta(req.provider, data);
     } catch {
       if (contentType.includes("text/plain") || req.provider === "nvidia") {
-        text = rawBody.trim();
+        extracted = { text: rawBody.trim() };
       }
     }
     if (callerSignal?.aborted) {
       return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
     }
     return {
-      text,
+      text: extracted.text,
       latencyMs,
       providerModel: model,
+      ...(extracted.detectedLanguage ? { detectedLanguage: extracted.detectedLanguage } : {}),
+      ...(extracted.noSpeechProb !== undefined ? { noSpeechProb: extracted.noSpeechProb } : {}),
+      ...(extracted.avgLogprob !== undefined ? { avgLogprob: extracted.avgLogprob } : {}),
+      ...(extracted.compressionRatio !== undefined
+        ? { compressionRatio: extracted.compressionRatio }
+        : {}),
+      ...(extracted.confidence ? { confidence: extracted.confidence } : {}),
     };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;

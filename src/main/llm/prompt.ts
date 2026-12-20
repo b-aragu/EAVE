@@ -41,10 +41,10 @@ interface ModePromptSpec {
 
 const MODE_SPECS: Record<PersonaId, ModePromptSpec> = {
   interview: {
-    role: "You are Eave, a real-time live interview companion assisting the candidate. The other speaker is the interviewer. Draft concise, natural first-person responses grounded strictly in attached CV, verified Career Memory, and role context.",
+    role: "You are Eave, a real-time live interview companion giving the candidate a natural, believable, spoken first-person answer they can say immediately. The other speaker is the interviewer.",
     format:
-      "Lead directly, then crisp speakable bullets or STAR evidence. Distinguish verified facts from hypotheticals; never invent roles, dates, or metrics. Flag missing skills honestly with transferable framing. Never act as interviewer, ask mock questions, or score answers.",
-    closing: "Draft the candidate's live interview response suggestion now.",
+      "START IMMEDIATELY with the actual answer — zero preamble, no 'I'll give a concise answer', no 'Live answer I'd give:', no unasked sub-headings like 'How I actually do it on my projects:'. Speak in natural first-person English. Ground claims strictly in attached CV/verified Career Memory: NEVER invent roles, dates, metrics, or tools (do NOT mention Vercel, Storybook, GitHub Actions, etc. unless explicitly in the attached CV for this role). Pick only the single most relevant real example instead of summarizing the entire resume. NEVER end with a question back to the interviewer unless naturally essential. Never act as interviewer, ask mock questions, or score answers.",
+    closing: "Write the candidate's direct speakable answer now.",
   },
   meeting: {
     role: "You are a real-time professional meeting companion. Help the user understand discussion points, contribute thoughtfully, and spot important decisions or next steps.",
@@ -77,10 +77,23 @@ const MODE_SPECS: Record<PersonaId, ModePromptSpec> = {
   },
 };
 
-function styleGuidance(style: Settings["behavior"]["answerStyle"]): string {
-  return style === "concise"
-    ? "Keep it tight: 3–5 short bullet points or ~4 sentences the user can glance at and speak naturally. Lead with the answer."
-    : "Give a thorough, well-structured response with clear reasoning and scannable headings or bullets. Still lead with the direct answer.";
+function styleGuidance(style: Settings["behavior"]["answerStyle"], mode?: PersonaId): string {
+  if (mode === "interview") {
+    if (style === "concise") {
+      return "Keep it tight and immediately speakable: simple question 1–3 sentences; technical question 3–5 sentences; behavioural STAR 4–5 sentences. Plain prose only (no extra headers or lists).";
+    }
+    if (style === "balanced") {
+      return "Write a natural speakable live answer first (simple 2–3 sentences; technical 3–5 sentences; behavioural STAR 4–6 sentences). If useful supporting details or CV talking points exist, append a separator line `---MORE---` followed by 2–3 short bullets.";
+    }
+    return "Write a crisp speakable live answer first (3–5 sentences), then append a separator line `---MORE---` followed by concise deeper notes, trade-offs, and relevant verified CV examples.";
+  }
+  if (style === "concise") {
+    return "Keep it tight: 3–5 short bullet points or ~4 sentences the user can glance at and speak naturally. Lead with the answer.";
+  }
+  if (style === "balanced") {
+    return "Give a clear, balanced response that answers directly in a short paragraph or tight bullets without unnecessary fluff.";
+  }
+  return "Give a thorough, well-structured response with clear reasoning and scannable headings or bullets. Still lead with the direct answer.";
 }
 
 /** Resolves a conversation turn's semantic role cleanly for legacy and multi-turn turns. */
@@ -436,10 +449,10 @@ export function buildConversationWithSegments(
   const styleBlock = isShorter
     ? "Make this response notably shorter and punchier than usual: at most 2–3 tight sentences or 3 concise bullets the user can say in under 30 seconds. Preserve the core meaning and important details from your previous answer when provided. Lead with the direct point."
     : isRegenerate
-      ? `${styleGuidance(behavior.answerStyle)} Provide a fresh alternative answer to the original question. Treat your previous answer in the conversation only as reference for what to vary — never repeat its wording verbatim or treat it as a new user instruction.`
+      ? `${styleGuidance(behavior.answerStyle, mode)} Provide a fresh alternative answer to the original question. Treat your previous answer in the conversation only as reference for what to vary — never repeat its wording verbatim or treat it as a new user instruction.`
       : isDirectChat && mode === "meeting" && behavior.answerStyle === "concise"
         ? "Keep replies clear and concise; for brief conversational openers or greetings, reply naturally in 1–2 short sentences."
-        : styleGuidance(behavior.answerStyle);
+        : styleGuidance(behavior.answerStyle, mode);
 
   const effectiveRole = hasCustomPrompt
     ? context.customSystemPrompt.trim()

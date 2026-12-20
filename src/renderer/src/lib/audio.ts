@@ -46,8 +46,8 @@ export interface AudioEngineOptions {
   onAllSourcesDisconnected?: () => void;
 }
 
-const MIN_UTTERANCE_SEC = 0.35;
-const MIN_VOICED_MS = 220;
+const MIN_UTTERANCE_SEC = 0.26;
+const MIN_VOICED_MS = 160;
 const MAX_UTTERANCE_SEC = 15;
 const MAX_BUFFER_SAMPLES = 48_000 * (MAX_UTTERANCE_SEC + 1);
 const MAX_SYS_RMS_HISTORY_MS = 8000;
@@ -59,6 +59,7 @@ interface ChannelStats {
   voicedMs: number;
   peakRms: number;
   rmsSum: number;
+  noiseFloorAtStart: number;
 }
 
 interface Channel {
@@ -81,10 +82,11 @@ interface Channel {
   lastVoiceTs: number;
   reportedEnded?: boolean;
   trackRef?: MediaStreamTrack | null;
+  noiseFloor: number;
   stats: ChannelStats;
 }
 
-function emptyStats(): ChannelStats {
+function emptyStats(noiseFloor = 0.004): ChannelStats {
   return {
     startedAt: 0,
     voicedFrames: 0,
@@ -92,6 +94,7 @@ function emptyStats(): ChannelStats {
     voicedMs: 0,
     peakRms: 0,
     rmsSum: 0,
+    noiseFloorAtStart: noiseFloor,
   };
 }
 
@@ -509,7 +512,8 @@ export class AudioEngine {
               buffer: [],
               bufferLen: 0,
               lastVoiceTs: 0,
-              stats: emptyStats(),
+              noiseFloor: Math.max(0.003, this.opts.vadThreshold * 0.45),
+              stats: emptyStats(Math.max(0.003, this.opts.vadThreshold * 0.45)),
             };
 
             const offChunk = window.eave.systemAudio.onChunk((ev) => {
@@ -637,8 +641,16 @@ export class AudioEngine {
       this.recordSystemEnergy(level, wallNow);
     }
 
-    const voiced = level > this.opts.vadThreshold;
+    const effectiveThreshold = Math.max(this.opts.vadThreshold, ch.noiseFloor * 2.15);
+    const releaseThreshold = effectiveThreshold * 0.8;
+    const voiced = ch.collecting ? level > releaseThreshold : level > effectiveThreshold;
     const chunkMs = (input.length / rate) * 1000;
+
+    if (!voiced && !ch.collecting) {
+      // Adaptive ambient noise floor tracking on non-speech frames
+      const clampedLevel = Math.max(0.0015, Math.min(0.04, level));
+      ch.noiseFloor = Math.max(0.002, Math.min(0.035, ch.noiseFloor * 0.96 + clampedLevel * 0.04));
+    }
 
     if (voiced) {
       if (!ch.collecting) {
@@ -650,6 +662,7 @@ export class AudioEngine {
           voicedMs: 0,
           peakRms: 0,
           rmsSum: 0,
+          noiseFloorAtStart: ch.noiseFloor,
         };
       }
       ch.lastVoiceTs = now;
@@ -698,7 +711,8 @@ export class AudioEngine {
       buffer: [],
       bufferLen: 0,
       lastVoiceTs: 0,
-      stats: emptyStats(),
+      noiseFloor: Math.max(0.003, this.opts.vadThreshold * 0.45),
+      stats: emptyStats(Math.max(0.003, this.opts.vadThreshold * 0.45)),
     };
 
     const maxSamples = Math.min(MAX_BUFFER_SAMPLES, Math.ceil(rate * MAX_UTTERANCE_SEC));
@@ -741,16 +755,29 @@ export class AudioEngine {
 
   private flush(speaker: Speaker, ch: Channel, rate: number): void {
     const { buffer, bufferLen, stats } = ch;
+    const noiseFloor = Math.max(0.0015, stats.noiseFloorAtStart || ch.noiseFloor || 0.004);
     ch.buffer = [];
     ch.bufferLen = 0;
     ch.collecting = false;
-    ch.stats = emptyStats();
+    ch.stats = emptyStats(ch.noiseFloor);
     if (this.stopping) return;
     if (bufferLen / rate < MIN_UTTERANCE_SEC) return;
-    // Reject tiny isolated noise spikes/clicks before firing an STT request
-    if (stats.voicedMs < MIN_VOICED_MS || stats.peakRms < Math.max(this.opts.vadThreshold * 1.15, 0.006)) {
+
+    const snrRatio = stats.peakRms / noiseFloor;
+    const minPeak = Math.max(this.opts.vadThreshold * 1.2, 0.008);
+    const isStrongShortReply =
+      stats.voicedMs >= MIN_VOICED_MS &&
+      snrRatio >= 2.2 &&
+      stats.peakRms >= Math.max(this.opts.vadThreshold * 1.4, 0.014);
+
+    // Reject tiny isolated noise spikes, steady fan hum, or low-SNR room noise
+    if (stats.peakRms < minPeak || snrRatio < 1.8) {
       return;
     }
+    if (!isStrongShortReply && stats.voicedMs < 220) {
+      return;
+    }
+
     const merged = concatFloat32(buffer);
     const samples16k = resampleTo16k(merged, rate);
     if (this.stopping || samples16k.length < 1600) return;
@@ -770,6 +797,8 @@ export class AudioEngine {
       peakRms: Number(stats.peakRms.toFixed(4)),
       avgRms: Number((stats.rmsSum / Math.max(1, stats.totalFrames)).toFixed(4)),
       voicedRatio: Number((stats.voicedFrames / Math.max(1, stats.totalFrames)).toFixed(3)),
+      noiseFloor: Number(noiseFloor.toFixed(4)),
+      snrRatio: Number(snrRatio.toFixed(2)),
       recentSystemPeakRms:
         speaker === "you"
           ? Number(this.getRecentSystemPeakRms(startedAt, endedAt).toFixed(4))

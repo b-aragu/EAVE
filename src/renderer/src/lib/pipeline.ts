@@ -6,6 +6,7 @@ import type {
   SourceChannel,
   Speaker,
   SttErrorCategory,
+  SttTranscribeResult,
   TranscriptEntry,
   ConversationTurn,
   InputSource,
@@ -50,12 +51,14 @@ import {
 } from "../../../shared/feedback";
 import {
   attributeUtterance,
+  computeLexicalOverlap,
   type RecentTranscriptTurn,
   type SpeakerAttributionResult,
   type TtsFeedbackContext,
 } from "../../../shared/speakerAttribution";
 import {
   analyzeUtteranceIntent,
+  type ActiveQuestionSnapshot,
   type UtteranceIntentAnalysis,
 } from "../../../shared/interviewConversation";
 import {
@@ -64,7 +67,7 @@ import {
   type AudioEngineOptions,
   type EmittedUtteranceMeta,
 } from "./audio";
-import { transcribeUtterance } from "./stt";
+import { transcribeUtterance, transcribeUtteranceDetailed } from "./stt";
 import { requestAnswer, requestSummary } from "./llm";
 import { terminateLocalWhisper, warmupLocalWhisper } from "./localWhisperClient";
 import { ttsController } from "./ttsController";
@@ -131,6 +134,7 @@ export function isLikelyCrossSpeakerEcho(
 export interface PipelineDeps {
   createAudioEngine?: (opts: AudioEngineOptions) => AudioEngineLike;
   transcribeUtterance?: typeof transcribeUtterance;
+  transcribeUtteranceDetailed?: typeof transcribeUtteranceDetailed;
   requestAnswer?: typeof requestAnswer;
   summarizeConversation?: (req: RollingSummaryRequest) => Promise<RollingSummaryResult>;
   warmupLocalWhisper?: typeof warmupLocalWhisper;
@@ -156,6 +160,7 @@ export interface AnswerOptions {
   focusRole?: "user" | "other";
   focusSource?: InputSource;
   userConfirmedExternalSend?: boolean;
+  questionId?: string;
 }
 
 export interface PipelineCallbacks {
@@ -167,6 +172,8 @@ export interface PipelineCallbacks {
     status: RollingSummaryStatus,
   ) => void;
   onTranscript: (e: TranscriptEntry) => void;
+  onRemoveTranscript?: (segmentId: string) => void;
+  onActiveQuestionChange?: (question: ActiveQuestionSnapshot | null) => void;
   onLevel?: (speaker: Speaker, level: number) => void;
   onChannelStatus?: (status: AudioChannelStatus) => void;
   onSegmentDiagnosticsChange?: (
@@ -184,6 +191,7 @@ export interface PipelineCallbacks {
     sessionId: string;
     sessionGeneration: number;
     question: string;
+    questionId?: string;
     shorter?: boolean;
     regenerate?: boolean;
     focusRole?: "user" | "other";
@@ -304,10 +312,15 @@ export class Pipeline {
   private segmentDiagnostics: LiveAudioSegmentDiagnostic[] = [];
   private committedSegmentIds = new Set<string>();
   private recentAttributedTurns: RecentTranscriptTurn[] = [];
+  private recentSuggestedAnswers: Array<{ text: string; ts: number }> = [];
+  private activeQuestionSnapshot: ActiveQuestionSnapshot | null = null;
+  private questionSeq = 0;
+  private sttCooldownUntilMs = 0;
+  private sttCooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private lastChannelStatus: AudioChannelStatus = { micActive: false, systemActive: false };
   private hasReportedChannelStatus = false;
-  private lastAutoAnsweredQuestion: { fingerprint: string; ts: number } | null = null;
-  private lastUtterance: { speaker: Speaker; text: string; ts: number } | null = null;
+  private lastAutoAnsweredQuestion: { fingerprint: string; questionId: string; ts: number } | null = null;
+  private lastUtterance: { speaker: Speaker; sourceChannel?: SourceChannel; text: string; ts: number } | null = null;
   private history: ConversationTurn[] = [];
   private openingGoalTurn: ConversationTurn | null = null;
   private draftLineage = new Map<number, AnswerDraft[]>();
@@ -318,18 +331,20 @@ export class Pipeline {
   private summaryJobVersion = 0;
   private lastSummaryFailureAt = 0;
   private sessionContext: SessionContext = createEmptySessionContext();
-  private lastCompletedAnswer: { question: string; text: string; sessionId: string } | null = null;
+  private lastCompletedAnswer: { question: string; text: string; sessionId: string; questionId?: string } | null = null;
   private cancelAnswer: (() => void) | null = null;
   private transcriptionControllers: AbortController[] = [];
 
   // H3: Auto-answer debounce/coalescing for rapid "them" utterances
   private autoAnswerDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAutoAnswerContext: string[] = [];
+  private pendingAutoAnswerQuestionId: string | null = null;
 
   private diagnostics: SessionDiagnosticsState = createInitialSessionDiagnostics();
 
   private readonly createEngine: (opts: AudioEngineOptions) => AudioEngineLike;
   private readonly transcribeFn: typeof transcribeUtterance;
+  private readonly transcribeDetailedFn: typeof transcribeUtteranceDetailed | null;
   private readonly requestAnswerFn: typeof requestAnswer;
   private readonly summarizeFn: ((req: RollingSummaryRequest) => Promise<RollingSummaryResult>) | null;
   private readonly warmupFn: typeof warmupLocalWhisper;
@@ -347,6 +362,9 @@ export class Pipeline {
   ) {
     this.createEngine = deps?.createAudioEngine ?? ((opts) => new AudioEngine(opts));
     this.transcribeFn = deps?.transcribeUtterance ?? transcribeUtterance;
+    this.transcribeDetailedFn =
+      deps?.transcribeUtteranceDetailed ??
+      (deps?.transcribeUtterance ? null : transcribeUtteranceDetailed);
     this.requestAnswerFn = deps?.requestAnswer ?? requestAnswer;
     this.summarizeFn =
       deps?.summarizeConversation ??
@@ -505,11 +523,18 @@ export class Pipeline {
     this.queuedSegments = [];
     this.cb.onTranscribing?.(false);
 
+    if (this.sttCooldownTimer) {
+      clearTimeout(this.sttCooldownTimer);
+      this.sttCooldownTimer = null;
+    }
+    this.sttCooldownUntilMs = 0;
+
     // H3: Clear auto-answer debounce timer
     if (this.autoAnswerDebounceTimer) {
       clearTimeout(this.autoAnswerDebounceTimer);
       this.autoAnswerDebounceTimer = null;
       this.pendingAutoAnswerContext = [];
+      this.pendingAutoAnswerQuestionId = null;
     }
 
     if (this.engine) {
@@ -985,18 +1010,56 @@ export class Pipeline {
       byteSize: 44 + samples.length * 2,
       sttProvider: s.stt.provider,
       sttModel: s.stt.model,
-      status: this.activeTranscriptions < MAX_INFLIGHT_TRANSCRIPTIONS ? "transcribing" : "queued",
+      status:
+        this.activeTranscriptions < MAX_INFLIGHT_TRANSCRIPTIONS &&
+        Date.now() >= this.sttCooldownUntilMs
+          ? "transcribing"
+          : "queued",
       retryCount: 0,
       latencyMs: null,
+      ...(meta?.snrRatio !== undefined ? { snrRatio: meta.snrRatio } : {}),
     });
 
     this.enqueueOrRunJob(job);
   }
 
+  private scheduleCooldownPump(): void {
+    const remaining = this.sttCooldownUntilMs - Date.now();
+    if (remaining <= 0) {
+      this.pumpNextQueuedJob();
+      return;
+    }
+    if (this.sttCooldownTimer) return;
+    this.sttCooldownTimer = setTimeout(() => {
+      this.sttCooldownTimer = null;
+      this.pumpNextQueuedJob();
+    }, remaining + 20);
+    (this.sttCooldownTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private insertJobByPriority(job: QueuedAudioJob): void {
+    // Prioritize interviewer/system audio ahead of mic audio under queue pressure
+    if (job.sourceChannel === "system") {
+      const firstMicIdx = this.queuedSegments.findIndex((q) => q.sourceChannel !== "system");
+      if (firstMicIdx >= 0) {
+        this.queuedSegments.splice(firstMicIdx, 0, job);
+        return;
+      }
+    }
+    this.queuedSegments.push(job);
+  }
+
   private enqueueOrRunJob(job: QueuedAudioJob): void {
-    if (this.activeTranscriptions >= MAX_INFLIGHT_TRANSCRIPTIONS) {
+    const cooldownActive = Date.now() < this.sttCooldownUntilMs;
+    if (this.activeTranscriptions >= MAX_INFLIGHT_TRANSCRIPTIONS || cooldownActive) {
       if (this.queuedSegments.length >= MAX_QUEUED_SEGMENTS) {
-        const evicted = this.queuedSegments.shift();
+        // Prefer evicting an older mic job before dropping an interviewer/system job
+        let evictIdx =
+          job.sourceChannel === "system"
+            ? this.queuedSegments.findIndex((q) => q.sourceChannel !== "system")
+            : 0;
+        if (evictIdx < 0) evictIdx = 0;
+        const [evicted] = this.queuedSegments.splice(evictIdx, 1);
         if (evicted) {
           this.patchSegmentDiagnostic(evicted.segmentId, {
             status: "discarded",
@@ -1009,13 +1072,20 @@ export class Pipeline {
         }
       }
       this.patchSegmentDiagnostic(job.segmentId, { status: "queued" });
-      this.queuedSegments.push(job);
+      this.insertJobByPriority(job);
+      if (cooldownActive) {
+        this.scheduleCooldownPump();
+      }
       return;
     }
     void this.runAudioJob(job);
   }
 
   private pumpNextQueuedJob(): void {
+    if (Date.now() < this.sttCooldownUntilMs) {
+      this.scheduleCooldownPump();
+      return;
+    }
     while (
       this.activeTranscriptions < MAX_INFLIGHT_TRANSCRIPTIONS &&
       this.queuedSegments.length > 0 &&
@@ -1059,18 +1129,23 @@ export class Pipeline {
     try {
       const ctx = this.cb.getSessionContext?.();
       const s = this.cb.getSettings();
-      const raw = await Promise.race([
-        this.transcribeFn(s, job.speaker, job.samples, controller.signal, {
-          requestId: this.createId(),
-          sessionGeneration: job.generationAtStart,
-          userConfirmedExternalSend: Boolean(ctx?.liveInterviewContext?.externalAiConsented),
-        }),
+      const sttCallMeta = {
+        requestId: this.createId(),
+        sessionGeneration: job.generationAtStart,
+        userConfirmedExternalSend: Boolean(ctx?.liveInterviewContext?.externalAiConsented),
+      };
+      const rawResult: SttTranscribeResult = await Promise.race([
+        this.transcribeDetailedFn
+          ? this.transcribeDetailedFn(s, job.speaker, job.samples, controller.signal, sttCallMeta)
+          : this.transcribeFn(s, job.speaker, job.samples, controller.signal, sttCallMeta).then(
+              (t) => ({ text: t }),
+            ),
         new Promise<never>((_, reject) => {
           onAbort = (): void => reject(new DOMException("Aborted", "AbortError"));
           controller.signal.addEventListener("abort", onAbort, { once: true });
         }),
       ]);
-      text = sanitizeTranscriptText(raw);
+      text = sanitizeTranscriptText(rawResult.text);
       const latencyMs = Date.now() - startedMs;
 
       if (
@@ -1085,11 +1160,21 @@ export class Pipeline {
       // Remove from failed buffer if recovery succeeded
       this.failedSegments.delete(job.segmentId);
 
+      const sttConfidenceMeta = {
+        detectedLanguage: rawResult.detectedLanguage,
+        noSpeechProb: rawResult.noSpeechProb,
+        avgLogprob: rawResult.avgLogprob,
+        compressionRatio: rawResult.compressionRatio,
+        confidence: rawResult.confidence,
+      };
+
       if (!text) {
         this.patchSegmentDiagnostic(job.segmentId, {
           status: "succeeded",
           latencyMs,
           suppressedReason: "whisper-hallucination",
+          ...(rawResult.noSpeechProb !== undefined ? { noSpeechProb: rawResult.noSpeechProb } : {}),
+          ...(rawResult.detectedLanguage ? { detectedLanguage: rawResult.detectedLanguage } : {}),
         });
         if (!job.isManualRecovery && job.seq >= 0) {
           this.pendingUtterances.set(job.seq, null);
@@ -1104,16 +1189,24 @@ export class Pipeline {
       const isLiveInterview =
         s.context.persona === "interview" || Boolean(ctx?.liveInterviewContext?.locked);
 
+      const baseTts = this.getTtsFeedbackFn();
+      const ttsContext: TtsFeedbackContext = {
+        ...baseTts,
+        recentSuggestedAnswers: this.recentSuggestedAnswers,
+      };
+
       const attribution = attributeUtterance({
         sourceChannel: job.sourceChannel,
         text,
         systemAudioActive: systemActive,
         configuredInterviewerName: ctx?.liveInterviewContext?.interviewerName,
         isLiveInterview,
+        configuredLanguage: s.stt.language,
         meta: job.meta,
+        sttMeta: sttConfidenceMeta,
         recentTurns: this.recentAttributedTurns,
         recentSystemPeakRms: job.meta?.recentSystemPeakRms ?? 0,
-        tts: this.getTtsFeedbackFn(),
+        tts: ttsContext,
       });
 
       if (attribution.suppressedAsEcho) {
@@ -1123,6 +1216,8 @@ export class Pipeline {
           speakerRole: attribution.role,
           attributionConfidence: attribution.confidence,
           suppressedReason: attribution.suppressedReason,
+          ...(rawResult.noSpeechProb !== undefined ? { noSpeechProb: rawResult.noSpeechProb } : {}),
+          ...(rawResult.detectedLanguage ? { detectedLanguage: rawResult.detectedLanguage } : {}),
         });
         if (!job.isManualRecovery && job.seq >= 0) {
           this.pendingUtterances.set(job.seq, null);
@@ -1144,6 +1239,8 @@ export class Pipeline {
         attributionConfidence: attribution.confidence,
         utteranceIntent: intent.intent,
         questionDetected: intent.isQuestion,
+        ...(rawResult.noSpeechProb !== undefined ? { noSpeechProb: rawResult.noSpeechProb } : {}),
+        ...(rawResult.detectedLanguage ? { detectedLanguage: rawResult.detectedLanguage } : {}),
       });
 
       if (job.isManualRecovery || job.seq < 0) {
@@ -1189,6 +1286,14 @@ export class Pipeline {
         retryAfterMs: errObj?.opts.retryAfterMs,
       });
 
+      if (category === "rate-limit") {
+        const cooldownMs = Math.min(
+          10_000,
+          Math.max(1200, errObj?.opts.retryAfterMs ?? this.retryBackoffMs[job.retryCount] ?? 1800),
+        );
+        this.sttCooldownUntilMs = Math.max(this.sttCooldownUntilMs, Date.now() + cooldownMs);
+      }
+
       if (
         retryable &&
         job.retryCount < this.maxAutoRetries &&
@@ -1214,7 +1319,8 @@ export class Pipeline {
           this.isGenerationActive(job.generationAtStart) &&
           (job.isManualRecovery || (this.audioActive && job.audioSeqAtStart === this.audioStartSeq))
         ) {
-          this.queuedSegments.unshift({ ...job, retryCount: nextRetry });
+          this.insertJobByPriority({ ...job, retryCount: nextRetry });
+          this.scheduleCooldownPump();
           return;
         }
       }
@@ -1293,7 +1399,10 @@ export class Pipeline {
     const normPrev = this.lastUtterance
       ? normalizeUtteranceForDedup(this.lastUtterance.text)
       : "";
+    const isSystemReplacingMicBleed =
+      slot.sourceChannel === "system" && this.lastUtterance?.sourceChannel === "mic";
     if (
+      !isSystemReplacingMicBleed &&
       this.lastUtterance &&
       this.lastUtterance.speaker === legacySpeaker &&
       now - this.lastUtterance.ts < 6000 &&
@@ -1307,28 +1416,113 @@ export class Pipeline {
       this.patchSegmentDiagnostic(slot.segmentId, { suppressedReason: "duplicate" });
       return;
     }
-    if (isLikelyCrossSpeakerEcho(this.lastUtterance, legacySpeaker, text, now)) {
+    if (!isSystemReplacingMicBleed && isLikelyCrossSpeakerEcho(this.lastUtterance, legacySpeaker, text, now)) {
       this.patchSegmentDiagnostic(slot.segmentId, { suppressedReason: "cross-channel-bleed" });
       return;
     }
 
+    // Re-check cross-channel bleed against ALL recent turns (fixes async out-of-order races)
+    if (attribution.sourceChannel === "mic") {
+      for (let i = this.recentAttributedTurns.length - 1; i >= 0; i--) {
+        const prev = this.recentAttributedTurns[i];
+        if (now - prev.ts > 7500) break;
+        if (prev.speaker === "them" || prev.speakerRole === "interviewer") {
+          if (computeLexicalOverlap(text, prev.text) >= 0.85) {
+            this.patchSegmentDiagnostic(slot.segmentId, { suppressedReason: "cross-channel-bleed" });
+            return;
+          }
+        }
+      }
+    } else if (attribution.sourceChannel === "system") {
+      // Retroactively remove mic bleed that raced ahead of the system-audio transcript!
+      for (let i = this.recentAttributedTurns.length - 1; i >= 0; i--) {
+        const prev = this.recentAttributedTurns[i];
+        if (now - prev.ts > 6000) break;
+        if (prev.speakerRole === "you" || prev.speakerRole === "unknown") {
+          if (prev.segmentId && computeLexicalOverlap(text, prev.text) >= 0.85) {
+            this.recentAttributedTurns.splice(i, 1);
+            this.patchSegmentDiagnostic(prev.segmentId, {
+              suppressedReason: "cross-channel-bleed",
+            });
+            const prevNorm = normalizeUtteranceForDedup(prev.text);
+            const hIdx = this.history.findIndex(
+              (h) => h.role === "user" && normalizeUtteranceForDedup(h.text) === prevNorm,
+            );
+            if (hIdx >= 0) this.history.splice(hIdx, 1);
+            this.cb.onRemoveTranscript?.(prev.segmentId);
+          }
+        }
+      }
+    }
+
     this.committedSegmentIds.add(slot.segmentId);
-    this.lastUtterance = { speaker: legacySpeaker, text, ts: now };
+    if (this.committedSegmentIds.size > 200) {
+      const oldest = this.committedSegmentIds.values().next().value;
+      if (oldest) this.committedSegmentIds.delete(oldest);
+    }
+    this.lastUtterance = {
+      speaker: legacySpeaker,
+      sourceChannel: slot.sourceChannel,
+      text,
+      ts: now,
+    };
     this.recentAttributedTurns.push({
+      segmentId: slot.segmentId,
       speaker: legacySpeaker,
       speakerRole: attribution.role,
       text,
       ts: now,
     });
-    if (this.recentAttributedTurns.length > 16) {
-      this.recentAttributedTurns = this.recentAttributedTurns.slice(-16);
+    if (this.recentAttributedTurns.length > 20) {
+      this.recentAttributedTurns = this.recentAttributedTurns.slice(-20);
     }
 
     // Cancel any queued interviewer auto-answer once the user starts responding
-    if (attribution.role === "you" && !intent.isFiller && this.autoAnswerDebounceTimer) {
-      clearTimeout(this.autoAnswerDebounceTimer);
-      this.autoAnswerDebounceTimer = null;
-      this.pendingAutoAnswerContext = [];
+    if (attribution.role === "you" && !intent.isFiller) {
+      if (this.autoAnswerDebounceTimer) {
+        clearTimeout(this.autoAnswerDebounceTimer);
+        this.autoAnswerDebounceTimer = null;
+        this.pendingAutoAnswerContext = [];
+        this.pendingAutoAnswerQuestionId = null;
+      }
+      if (this.activeQuestionSnapshot && this.activeQuestionSnapshot.status !== "user-answering") {
+        this.activeQuestionSnapshot = {
+          ...this.activeQuestionSnapshot,
+          status: "user-answering",
+        };
+        this.cb.onActiveQuestionChange?.({ ...this.activeQuestionSnapshot });
+      }
+    }
+
+    const isInterviewerTurn =
+      attribution.role === "interviewer" || attribution.role === "other";
+
+    // Assign a stable question ID when an interviewer asks a new substantive question or follow-up
+    let turnQuestionId: string | undefined;
+    if (isInterviewerTurn && intent.isQuestion && attribution.confidence !== "low") {
+      const sameAsActive =
+        this.activeQuestionSnapshot &&
+        (normalizeUtteranceForDedup(this.activeQuestionSnapshot.text) ===
+          intent.normalizedFingerprint ||
+          computeLexicalOverlap(this.activeQuestionSnapshot.text, text) >= 0.78);
+      if (sameAsActive && this.activeQuestionSnapshot) {
+        turnQuestionId = this.activeQuestionSnapshot.id;
+      } else {
+        turnQuestionId = `q-${++this.questionSeq}-${now}`;
+        // Supersede any in-flight answer for an older question immediately on interruption
+        if (this.cancelAnswer) {
+          this.cancelAnswerGeneration();
+        }
+        this.activeQuestionSnapshot = {
+          id: turnQuestionId,
+          text,
+          speakerLabel: attribution.label,
+          isFollowUp: intent.intent === "follow-up" || intent.intent === "clarification",
+          detectedAt: now,
+          status: "active",
+        };
+        this.cb.onActiveQuestionChange?.({ ...this.activeQuestionSnapshot });
+      }
     }
 
     this.pushEntry(legacySpeaker, text, "live", {
@@ -1341,12 +1535,11 @@ export class Pipeline {
       utteranceIntent: intent.intent,
       isQuestion: intent.isQuestion,
       isFiller: intent.isFiller,
+      ...(turnQuestionId ? { questionId: turnQuestionId } : {}),
     });
 
     const s = this.cb.getSettings();
     let triggeredAnswer = false;
-    const isInterviewerTurn =
-      attribution.role === "interviewer" || attribution.role === "other";
     if (isInterviewerTurn && s.behavior.autoAnswer) {
       const qualifies = s.behavior.autoAnswerQuestionsOnly
         ? intent.shouldAutoAnswer
@@ -1359,12 +1552,12 @@ export class Pipeline {
           now - this.lastAutoAnsweredQuestion.ts < 25_000 &&
           this.pendingAutoAnswerContext.length === 0;
         if (!isDuplicateQuestion) {
-          this.scheduleAutoAnswer(text, intent);
+          this.scheduleAutoAnswer(text, intent, turnQuestionId);
           triggeredAnswer = true;
         }
       } else if (intent.isIncomplete && this.pendingAutoAnswerContext.length > 0) {
         // Extend coalesce window so multi-part paused interviewer clauses stay grouped
-        this.scheduleAutoAnswer(text, intent);
+        this.scheduleAutoAnswer(text, intent, this.pendingAutoAnswerQuestionId ?? undefined);
         triggeredAnswer = true;
       }
     }
@@ -1374,24 +1567,35 @@ export class Pipeline {
   }
 
   /** H3: Schedule auto-answer with debounce to coalesce rapid utterances & incomplete clauses */
-  private scheduleAutoAnswer(text: string, intent?: UtteranceIntentAnalysis): void {
+  private scheduleAutoAnswer(
+    text: string,
+    intent?: UtteranceIntentAnalysis,
+    questionId?: string,
+  ): void {
     const myGeneration = this.sessionGeneration;
     this.pendingAutoAnswerContext.push(text);
+    if (questionId) {
+      this.pendingAutoAnswerQuestionId = questionId;
+    }
     if (this.autoAnswerDebounceTimer) {
       clearTimeout(this.autoAnswerDebounceTimer);
       this.autoAnswerDebounceTimer = null;
     }
     if (this.autoAnswerDebounceMs <= 0) {
       const combined = this.pendingAutoAnswerContext.join(" ");
+      const boundQid = this.pendingAutoAnswerQuestionId ?? questionId ?? `q-${++this.questionSeq}-${Date.now()}`;
       this.pendingAutoAnswerContext = [];
+      this.pendingAutoAnswerQuestionId = null;
       this.lastAutoAnsweredQuestion = {
         fingerprint: analyzeUtteranceIntent(combined).normalizedFingerprint,
+        questionId: boundQid,
         ts: Date.now(),
       };
       this.answer(combined, {
         focusRole: "other",
         focusSource: "live",
         action: "answer",
+        questionId: boundQid,
       });
     } else {
       const waitMs = intent?.isIncomplete
@@ -1401,22 +1605,27 @@ export class Pipeline {
         this.autoAnswerDebounceTimer = null;
         if (!this.isGenerationActive(myGeneration) || !this.audioActive) {
           this.pendingAutoAnswerContext = [];
+          this.pendingAutoAnswerQuestionId = null;
           return;
         }
         const combined = this.pendingAutoAnswerContext.join(" ");
+        const boundQid = this.pendingAutoAnswerQuestionId ?? questionId ?? `q-${++this.questionSeq}-${Date.now()}`;
         this.pendingAutoAnswerContext = [];
+        this.pendingAutoAnswerQuestionId = null;
         const analysis = analyzeUtteranceIntent(combined);
         if (!analysis.isQuestion && this.cb.getSettings().behavior.autoAnswerQuestionsOnly) {
           return;
         }
         this.lastAutoAnsweredQuestion = {
           fingerprint: analysis.normalizedFingerprint,
+          questionId: boundQid,
           ts: Date.now(),
         };
         this.answer(combined, {
           focusRole: "other",
           focusSource: "live",
           action: "answer",
+          questionId: boundQid,
         });
       }, waitMs);
     }
@@ -1505,7 +1714,11 @@ export class Pipeline {
     this.segmentDiagnostics = [];
     this.committedSegmentIds.clear();
     this.recentAttributedTurns = [];
+    this.recentSuggestedAnswers = [];
+    this.activeQuestionSnapshot = null;
     this.lastAutoAnsweredQuestion = null;
+    this.pendingAutoAnswerQuestionId = null;
+    this.cb.onActiveQuestionChange?.(null);
     this.emitSegmentDiagnostics();
   }
 
@@ -1830,10 +2043,16 @@ export class Pipeline {
     };
 
     let fullAnswer = "";
+    const boundQuestionId = opts?.questionId ?? this.activeQuestionSnapshot?.id;
+    if (this.activeQuestionSnapshot && boundQuestionId === this.activeQuestionSnapshot.id) {
+      this.activeQuestionSnapshot = { ...this.activeQuestionSnapshot, status: "generating" };
+      this.cb.onActiveQuestionChange?.({ ...this.activeQuestionSnapshot });
+    }
     this.cb.onAnswerStart({
       sessionId: mySessionId,
       sessionGeneration: myGeneration,
       question: cleanFocus,
+      ...(boundQuestionId ? { questionId: boundQuestionId } : {}),
       shorter: action === "shorter" || undefined,
       regenerate: action === "regenerate" || undefined,
       focusRole,
@@ -1925,11 +2144,20 @@ export class Pipeline {
           return;
         }
         this.recordAssistantAnswer(trimmedAnswer, action, previousAnswer);
+        this.recentSuggestedAnswers.push({ text: trimmedAnswer, ts: Date.now() });
+        if (this.recentSuggestedAnswers.length > 6) {
+          this.recentSuggestedAnswers = this.recentSuggestedAnswers.slice(-6);
+        }
         this.lastCompletedAnswer = {
           question: cleanFocus,
           text: trimmedAnswer,
           sessionId: mySessionId,
+          ...(boundQuestionId ? { questionId: boundQuestionId } : {}),
         };
+        if (this.activeQuestionSnapshot && boundQuestionId === this.activeQuestionSnapshot.id) {
+          this.activeQuestionSnapshot = { ...this.activeQuestionSnapshot, status: "answered" };
+          this.cb.onActiveQuestionChange?.({ ...this.activeQuestionSnapshot });
+        }
         this.cb.onAnswerDone({
           sessionGeneration: myGeneration,
           succeeded: true,

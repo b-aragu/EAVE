@@ -30,6 +30,7 @@ import {
 import { createEmptySessionContext, normalizeSessionContext } from "../../shared/profile";
 import type { AudioChannelStatus } from "./lib/audio";
 import { createInitialSessionDiagnostics } from "./lib/pipeline";
+import type { ActiveQuestionSnapshot } from "../../shared/interviewConversation";
 
 export type CheckStatus = "not-configured" | "checking" | "ready" | "needs-attention";
 
@@ -83,6 +84,7 @@ export interface AnswerStartMeta {
   sessionId?: string | null;
   sessionGeneration?: number;
   question?: string;
+  questionId?: string;
   providerLabel?: string;
   shorter?: boolean;
   regenerate?: boolean;
@@ -130,6 +132,12 @@ interface EaveState {
   answerCancelled: boolean;
   activeAnswerSessionId: string | null;
   activeQuestion: string;
+  activeQuestionId: string | null;
+  activeQuestionSpeaker: string;
+  activeQuestionIsFollowUp: boolean;
+  activeQuestionStatus: ActiveQuestionSnapshot["status"] | null;
+  answerQuestionId: string | null;
+  answerStale: boolean;
   activeProviderLabel: string;
   activeShorter: boolean;
   activeAction: LlmRequestAction;
@@ -196,6 +204,8 @@ interface EaveState {
   setMicCheck: (patch: Partial<SourceCheckState>) => void;
   setSystemCheck: (patch: Partial<SourceCheckState>) => void;
   addTranscript: (e: TranscriptEntry) => void;
+  removeTranscriptBySegmentId: (segmentId: string) => void;
+  setActiveQuestionSnapshot: (q: ActiveQuestionSnapshot | null) => void;
   setConversationThreads: (threads: ConversationThreadSummary[]) => void;
   setActiveThreadMeta: (patch: {
     id?: string | null;
@@ -250,6 +260,12 @@ export const useStore = create<EaveState>()((set) => ({
   answerCancelled: false,
   activeAnswerSessionId: null,
   activeQuestion: "",
+  activeQuestionId: null,
+  activeQuestionSpeaker: "",
+  activeQuestionIsFollowUp: false,
+  activeQuestionStatus: null,
+  answerQuestionId: null,
+  answerStale: false,
   activeProviderLabel: "",
   activeShorter: false,
   activeAction: "answer",
@@ -306,6 +322,12 @@ export const useStore = create<EaveState>()((set) => ({
               answerCancelled: false,
               activeAnswerSessionId: snap.sessionId,
               activeQuestion: "",
+              activeQuestionId: null,
+              activeQuestionSpeaker: "",
+              activeQuestionIsFollowUp: false,
+              activeQuestionStatus: null,
+              answerQuestionId: null,
+              answerStale: false,
               activeProviderLabel: "",
               activeShorter: false,
               activeAction: "answer" as const,
@@ -534,6 +556,36 @@ export const useStore = create<EaveState>()((set) => ({
         error: null,
       };
     }),
+  removeTranscriptBySegmentId: (segmentId) =>
+    set((st) => {
+      if (!segmentId) return st;
+      const filtered = st.transcript.filter((t) => t.segmentId !== segmentId);
+      if (filtered.length === st.transcript.length) return st;
+      return { transcript: filtered };
+    }),
+  setActiveQuestionSnapshot: (q) =>
+    set((st) => {
+      if (!q) {
+        return {
+          activeQuestionId: null,
+          activeQuestionSpeaker: "",
+          activeQuestionIsFollowUp: false,
+          activeQuestionStatus: null,
+          answerStale: false,
+        };
+      }
+      const answerIsFromOlderQuestion = Boolean(
+        st.answer.trim() && st.answerQuestionId && st.answerQuestionId !== q.id,
+      );
+      return {
+        activeQuestion: q.text,
+        activeQuestionId: q.id,
+        activeQuestionSpeaker: q.speakerLabel,
+        activeQuestionIsFollowUp: q.isFollowUp,
+        activeQuestionStatus: q.status,
+        answerStale: answerIsFromOlderQuestion,
+      };
+    }),
   clearConversation: () =>
     set({
       transcript: [],
@@ -542,6 +594,12 @@ export const useStore = create<EaveState>()((set) => ({
       answerCancelled: false,
       activeAnswerSessionId: null,
       activeQuestion: "",
+      activeQuestionId: null,
+      activeQuestionSpeaker: "",
+      activeQuestionIsFollowUp: false,
+      activeQuestionStatus: null,
+      answerQuestionId: null,
+      answerStale: false,
       activeProviderLabel: "",
       activeShorter: false,
       activeAction: "answer",
@@ -639,6 +697,9 @@ export const useStore = create<EaveState>()((set) => ({
         answerCancelled: false,
         activeAnswerSessionId: meta?.sessionId ?? st.sessionId,
         activeQuestion: nextQuestion,
+        activeQuestionId: meta?.questionId ?? st.activeQuestionId,
+        answerQuestionId: meta?.questionId ?? st.activeQuestionId,
+        answerStale: false,
         activeProviderLabel: meta?.providerLabel ?? st.activeProviderLabel,
         activeShorter: Boolean(meta?.shorter),
         activeAction: nextAction,

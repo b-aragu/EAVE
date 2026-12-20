@@ -226,7 +226,7 @@ export function classifyPromptReasoningNeed(opts: {
   focusText: string;
   kind: "live" | "career" | "summary" | "benchmark";
   persona?: PersonaId;
-  answerStyle?: "concise" | "detailed";
+  answerStyle?: "concise" | "balanced" | "detailed";
 }): NvidiaReasoningNeed {
   if (opts.kind === "summary" || opts.kind === "benchmark") {
     return "none";

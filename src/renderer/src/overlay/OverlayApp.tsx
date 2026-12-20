@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } 
 import { APP_NAME } from "@shared/branding";
 import { formatConversationStateLabel } from "@shared/interviewConversation";
 import type { OverlaySyncPayload } from "@shared/ipc";
+import { parseTwoLayerAnswer } from "@shared/liveAnswerFormat";
 import { shouldAcceptOverlaySync } from "@shared/sessionSync";
 import type { RendererSettings } from "@shared/types";
 import { sanitizeErrorText } from "@shared/feedback";
@@ -63,6 +64,7 @@ export function OverlayApp(): JSX.Element {
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [expandedPrevId, setExpandedPrevId] = useState<string | null>(null);
+  const [overlayDetailsOpen, setOverlayDetailsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [isDocumentVisible, setIsDocumentVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible",
@@ -100,13 +102,17 @@ export function OverlayApp(): JSX.Element {
       if (sessionChanged || incoming.sessionState === "ended") {
         setHistoryOpen(false);
         setExpandedPrevId(null);
+        setOverlayDetailsOpen(false);
         setShowJumpLatest(false);
+      }
+      if (incoming.activeQuestionId && incoming.activeQuestionId !== state.activeQuestionId) {
+        setOverlayDetailsOpen(false);
       }
       setState(incoming);
     });
     window.eave.overlay.requestSync();
     return off;
-  }, []);
+  }, [state.activeQuestionId]);
 
   useEffect(() => {
     window.eave.settings.get().then(setSettings);
@@ -581,7 +587,7 @@ export function OverlayApp(): JSX.Element {
             onScroll={onBodyScroll}
             className="scroll-panel h-full overflow-y-auto overflow-x-hidden px-4 pt-3.5 pb-8 select-text"
           >
-            {state.lastQuestion && (state.answer || state.answering) && (
+            {state.lastQuestion && (state.answer || state.answering || state.answerStale) && (
               <div
                 data-testid="overlay-active-question-card"
                 className={`mb-3.5 rounded-[10px] border border-l-[3px] px-3 py-2 transition-all ${
@@ -607,7 +613,9 @@ export function OverlayApp(): JSX.Element {
                     <span>
                       {state.userSpeaking
                         ? `Answering · ${questionSpeakerLabel}`
-                        : `Question · ${questionSpeakerLabel}`}
+                        : state.questionIsFollowUp
+                          ? `Follow-up · ${questionSpeakerLabel}`
+                          : `Question · ${questionSpeakerLabel}`}
                     </span>
                   </span>
                   {state.interviewerSpeaking && (
@@ -620,6 +628,15 @@ export function OverlayApp(): JSX.Element {
               </div>
             )}
 
+            {state.answerStale && (
+              <div
+                data-testid="overlay-stale-answer-banner"
+                className="mb-2.5 flex items-center gap-1.5 rounded-lg border border-state-warning-border bg-state-warning-soft px-2.5 py-1.5 text-[11px] font-medium text-state-warning"
+              >
+                <span>New question detected — updating suggested answer…</span>
+              </div>
+            )}
+
             {state.answering && !state.answer ? (
               <div className="space-y-2.5 pt-1" aria-label="Generating response">
                 <Skeleton className="mb-3.5 h-3.5 w-[64%]" />
@@ -628,12 +645,45 @@ export function OverlayApp(): JSX.Element {
                 <Skeleton className="h-3 w-[68%]" />
               </div>
             ) : state.answer ? (
-              <AnswerMarkdown
-                content={state.answer}
-                streaming={state.answering}
-                surface="overlay"
-                style={{ fontSize }}
-              />
+              (() => {
+                const parsed = parseTwoLayerAnswer(state.answer);
+                return (
+                  <div className={state.answerStale ? "opacity-55 transition-opacity" : ""}>
+                    <AnswerMarkdown
+                      content={parsed.liveAnswer}
+                      streaming={state.answering}
+                      surface="overlay"
+                      style={{ fontSize }}
+                    />
+                    {parsed.hasAdditionalContext && !state.answering && (
+                      <div className="mt-2.5 border-t border-line-subtle pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setOverlayDetailsOpen((v) => !v)}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-bg-hover hover:text-ink-primary ${FOCUS_RING}`}
+                        >
+                          {overlayDetailsOpen ? (
+                            <ChevronDown size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                          ) : (
+                            <ChevronRight size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                          )}
+                          <span>{overlayDetailsOpen ? "Hide supporting details" : "More details"}</span>
+                        </button>
+                        {overlayDetailsOpen && (
+                          <div className="mt-1.5 rounded-lg bg-bg-subtle px-2.5 py-2">
+                            <AnswerMarkdown
+                              content={parsed.additionalContext}
+                              streaming={false}
+                              surface="overlay"
+                              style={{ fontSize: Math.max(12, fontSize - 1) }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
             ) : recentTranscript.length > 0 ? (
               <div className="space-y-2 pt-1" data-testid="overlay-recent-transcript">
                 <div className="text-[10.5px] font-medium uppercase tracking-wide text-ink-muted">

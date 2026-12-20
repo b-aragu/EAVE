@@ -202,6 +202,11 @@ export interface OverlaySyncPayload {
   queuedSegments?: number;
   retryingSegments?: number;
   failedSegments?: number;
+  suppressedSegmentsCount?: number;
+  activeQuestionId?: string;
+  answerQuestionId?: string;
+  answerStale?: boolean;
+  questionIsFollowUp?: boolean;
   recentTranscript?: OverlayTranscriptPreviewItem[];
 }
 

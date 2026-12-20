@@ -372,7 +372,11 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       if (autoAnswerQuestionsOnly !== undefined) {
         next.autoAnswerQuestionsOnly = autoAnswerQuestionsOnly;
       }
-      if (out.behavior.answerStyle === "concise" || out.behavior.answerStyle === "detailed") {
+      if (
+        out.behavior.answerStyle === "concise" ||
+        out.behavior.answerStyle === "balanced" ||
+        out.behavior.answerStyle === "detailed"
+      ) {
         next.answerStyle = out.behavior.answerStyle;
       }
       const retainConversationHistory = asBoolean(out.behavior.retainConversationHistory);
@@ -1149,6 +1153,16 @@ export function validateOverlaySyncPayload(input: unknown): OverlaySyncPayload |
   const queuedSegments = asNonNegBoundedInt(input.queuedSegments, 100);
   const retryingSegments = asNonNegBoundedInt(input.retryingSegments, 100);
   const failedSegments = asNonNegBoundedInt(input.failedSegments, 100);
+  const suppressedSegmentsCount = asNonNegBoundedInt(input.suppressedSegmentsCount, 10_000);
+
+  let activeQuestionId: string | undefined;
+  if (typeof input.activeQuestionId === "string" && input.activeQuestionId.trim()) {
+    activeQuestionId = input.activeQuestionId.trim().slice(0, 128);
+  }
+  let answerQuestionId: string | undefined;
+  if (typeof input.answerQuestionId === "string" && input.answerQuestionId.trim()) {
+    answerQuestionId = input.answerQuestionId.trim().slice(0, 128);
+  }
 
   let recentTranscript: OverlayTranscriptPreviewItem[] | undefined;
   if (Array.isArray(input.recentTranscript)) {
@@ -1208,6 +1222,13 @@ export function validateOverlaySyncPayload(input: unknown): OverlaySyncPayload |
     ...(queuedSegments !== undefined ? { queuedSegments } : {}),
     ...(retryingSegments !== undefined ? { retryingSegments } : {}),
     ...(failedSegments !== undefined ? { failedSegments } : {}),
+    ...(suppressedSegmentsCount !== undefined ? { suppressedSegmentsCount } : {}),
+    ...(activeQuestionId !== undefined ? { activeQuestionId } : {}),
+    ...(answerQuestionId !== undefined ? { answerQuestionId } : {}),
+    ...(typeof input.answerStale === "boolean" ? { answerStale: input.answerStale } : {}),
+    ...(typeof input.questionIsFollowUp === "boolean"
+      ? { questionIsFollowUp: input.questionIsFollowUp }
+      : {}),
     ...(recentTranscript !== undefined ? { recentTranscript } : {}),
   };
 }

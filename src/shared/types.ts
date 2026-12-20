@@ -15,11 +15,15 @@ export type SourceChannel = "mic" | "system" | "manual";
 export type UtteranceIntent =
   | "question"
   | "follow-up"
+  | "clarification"
   | "statement"
   | "greeting"
+  | "introduction"
   | "acknowledgement"
   | "audio-check"
-  | "incomplete";
+  | "closing"
+  | "incomplete"
+  | "noise";
 
 export type InterviewConversationState =
   | "idle"
@@ -94,7 +98,16 @@ export interface LiveAudioSegmentDiagnostic {
   attributionConfidence?: AttributionConfidence;
   utteranceIntent?: UtteranceIntent;
   questionDetected?: boolean;
-  suppressedReason?: "cross-channel-bleed" | "tts-feedback" | "whisper-hallucination" | "duplicate";
+  snrRatio?: number;
+  noSpeechProb?: number;
+  detectedLanguage?: string;
+  suppressedReason?:
+    | "cross-channel-bleed"
+    | "tts-feedback"
+    | "whisper-hallucination"
+    | "duplicate"
+    | "low-confidence"
+    | "language-mismatch";
 }
 
 export type SttProviderId =
@@ -152,7 +165,7 @@ export interface WorkspaceSettings {
   experienceChosen: boolean;
 }
 
-export type AnswerStyle = "concise" | "detailed";
+export type AnswerStyle = "concise" | "balanced" | "detailed";
 
 export type CommunicationStylePreference =
   | "default"
@@ -963,6 +976,7 @@ export interface TranscriptEntry {
   utteranceIntent?: UtteranceIntent;
   isQuestion?: boolean;
   isFiller?: boolean;
+  questionId?: string;
 }
 
 /** One turn in the conversation history sent to the LLM. */
@@ -1056,6 +1070,11 @@ export interface SttTranscribeResult {
   retryAfterMs?: number;
   latencyMs?: number;
   providerModel?: string;
+  detectedLanguage?: string;
+  noSpeechProb?: number;
+  avgLogprob?: number;
+  compressionRatio?: number;
+  confidence?: AttributionConfidence;
 }
 
 export interface PersistedConversationAnswer {

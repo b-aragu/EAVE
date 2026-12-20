@@ -10,7 +10,9 @@ import {
   deriveInterviewConversationState,
   formatConversationStateLabel,
 } from "@shared/interviewConversation";
+import { parseTwoLayerAnswer } from "@shared/liveAnswerFormat";
 import type {
+  AnswerStyle,
   ExperienceWorkspace,
   InputSource,
   LiveAudioSegmentDiagnostic,
@@ -217,6 +219,7 @@ const LiveCaptureStatusStrip = memo(function LiveCaptureStatusStrip({
           : "bg-bg-elevated text-ink-secondary";
 
   const failedRows = segmentDiagnostics.filter((d) => d.status === "failed");
+  const filteredCount = segmentDiagnostics.filter((d) => Boolean(d.suppressedReason)).length;
 
   return (
     <div className="mx-4 mb-2 space-y-1.5" data-testid="live-capture-status-strip">
@@ -295,7 +298,8 @@ const LiveCaptureStatusStrip = memo(function LiveCaptureStatusStrip({
             onClick={() => setDiagOpen((v) => !v)}
             className={`rounded px-1.5 py-0.5 text-ink-muted hover:bg-bg-hover hover:text-ink-primary ${FOCUS_RING}`}
           >
-            Diagnostics{segmentDiagnostics.length > 0 ? ` (${segmentDiagnostics.length})` : ""}
+            {filteredCount > 0 ? `Filtered (${filteredCount}) · ` : ""}Diagnostics
+            {segmentDiagnostics.length > 0 ? ` (${segmentDiagnostics.length})` : ""}
           </button>
         </div>
       </div>
@@ -768,6 +772,12 @@ export function LivePanel({
   const answering = useStore((s) => s.answering);
   const answerCancelled = useStore((s) => s.answerCancelled);
   const activeQuestion = useStore((s) => s.activeQuestion);
+  const activeQuestionSpeaker = useStore((s) => s.activeQuestionSpeaker);
+  const activeQuestionIsFollowUp = useStore((s) => s.activeQuestionIsFollowUp);
+  const activeQuestionStatus = useStore((s) => s.activeQuestionStatus);
+  const answerStale = useStore((s) => s.answerStale);
+  const setSettings = useStore((s) => s.setSettings);
+  const [supportingDetailsOpen, setSupportingDetailsOpen] = useState(false);
   const activeFocusRole = useStore((s) => s.activeFocusRole);
   const activeFocusSource = useStore((s) => s.activeFocusSource);
   const activeProviderLabel = useStore((s) => s.activeProviderLabel);
@@ -2678,6 +2688,37 @@ export function LivePanel({
                     <span className="font-body-strong">Stop generating</span>
                   </Button>
                 )}
+                {isLiveInterviewMode && settings && (
+                  <div
+                    role="group"
+                    aria-label="Live answer detail level"
+                    data-testid="live-answer-style-switcher"
+                    className="hidden items-center rounded-md border border-line-subtle bg-bg-subtle p-0.5 sm:inline-flex"
+                  >
+                    {(["concise", "balanced", "detailed"] as AnswerStyle[]).map((style) => {
+                      const active = settings.behavior.answerStyle === style;
+                      return (
+                        <button
+                          key={style}
+                          type="button"
+                          onClick={() => {
+                            void window.eave.settings
+                              .set({ behavior: { answerStyle: style } })
+                              .then(setSettings)
+                              .catch(() => undefined);
+                          }}
+                          className={`rounded px-2 py-0.5 font-caption2 font-medium capitalize transition-colors ${FOCUS_RING} ${
+                            active
+                              ? "bg-bg-surface text-ink-primary shadow-xs"
+                              : "text-ink-muted hover:text-ink-primary"
+                          }`}
+                        >
+                          {style}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {hasUnansweredLatestTurn && (
                   <Button
                     variant="secondary"
@@ -2717,19 +2758,61 @@ export function LivePanel({
           >
             {answer || answering || answerCancelled || Boolean(error) || previousAnswers.length > 0 ? (
               <div className="max-w-[78ch] pt-0.5">
-                {/* Real Current-Question Anchor (never hardcoded) */}
-                {(answer || answering || answerCancelled || Boolean(error)) && activeQuestionText && (
-                  <div className="mb-3.5 flex items-baseline gap-2 rounded-md border border-line-subtle bg-bg-subtle px-3 py-2">
-                    <span className="shrink-0 font-caption2 font-medium text-ink-muted">
-                      Question
-                    </span>
+                {/* Dedicated Active Interviewer Question Card */}
+                {(answer || answering || answerCancelled || Boolean(error) || (isLiveInterviewMode && activeQuestionText)) && activeQuestionText && (
+                  <div
+                    data-testid="live-active-question-card"
+                    className={`mb-4 rounded-xl border border-l-[3px] px-3.5 py-2.5 ${
+                      activeQuestionStatus === "user-answering"
+                        ? "border-line-subtle border-l-state-success/70 bg-bg-subtle"
+                        : "border-accent-border border-l-accent bg-accent-tint/55"
+                    }`}
+                  >
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2 font-caption2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-semibold ${
+                          activeQuestionStatus === "user-answering"
+                            ? "text-state-success"
+                            : "text-accent-text"
+                        }`}
+                      >
+                        <span>
+                          {activeQuestionSpeaker || (isLiveInterviewMode ? "Interviewer" : "Question")}
+                        </span>
+                        {isLiveInterviewMode && (
+                          <span className="rounded-full bg-bg-surface/80 px-1.5 py-0.5 font-medium text-ink-secondary">
+                            {activeQuestionIsFollowUp ? "Follow-up" : "Active question"}
+                          </span>
+                        )}
+                      </span>
+                      {isLiveInterviewMode && activeQuestionStatus && (
+                        <span className="text-ink-muted">
+                          {activeQuestionStatus === "generating"
+                            ? "Generating answer…"
+                            : activeQuestionStatus === "user-answering"
+                              ? "You're answering"
+                              : activeQuestionStatus === "answered"
+                                ? "Answered"
+                                : "Ready"}
+                        </span>
+                      )}
+                    </div>
                     <p
-                      className="min-w-0 line-clamp-2 font-body text-ink-primary"
+                      className="min-w-0 font-body leading-relaxed text-ink-primary"
                       title={activeQuestionText}
                     >
                       {activeQuestionText}
                     </p>
                   </div>
+                )}
+
+                {answerStale && (
+                  <Notice
+                    tone="warning"
+                    compact
+                    className="mb-3"
+                    message="New question detected — updating the suggested answer below."
+                  />
                 )}
 
                 {answering && !answer ? (
@@ -2742,12 +2825,46 @@ export function LivePanel({
                     </div>
                   </div>
                 ) : displayedAnswerText ? (
-                  <div>
+                  (() => {
+                    const parsedAnswer = isLiveInterviewMode
+                      ? parseTwoLayerAnswer(displayedAnswerText)
+                      : { liveAnswer: displayedAnswerText, additionalContext: "", hasAdditionalContext: false };
+                    return (
+                  <div className={answerStale ? "opacity-60 transition-opacity" : ""}>
                     <AnswerMarkdown
-                      content={displayedAnswerText}
+                      content={parsedAnswer.liveAnswer}
                       streaming={answering}
                       className="font-body"
                     />
+
+                    {parsedAnswer.hasAdditionalContext && !answering && (
+                      <div className="mt-3.5 rounded-xl border border-line-subtle bg-bg-subtle">
+                        <button
+                          type="button"
+                          data-testid="live-supporting-details-toggle"
+                          aria-expanded={supportingDetailsOpen}
+                          onClick={() => setSupportingDetailsOpen((v) => !v)}
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-caption1 font-medium text-ink-secondary hover:text-ink-primary ${FOCUS_RING}`}
+                        >
+                          <span>Supporting details (optional)</span>
+                          <ChevronDown
+                            size={13}
+                            strokeWidth={ICON_STROKE}
+                            className={`transition-transform ${supportingDetailsOpen ? "rotate-180" : ""}`}
+                            aria-hidden="true"
+                          />
+                        </button>
+                        {supportingDetailsOpen && (
+                          <div className="border-t border-line-subtle px-3 py-2.5">
+                            <AnswerMarkdown
+                              content={parsedAnswer.additionalContext}
+                              streaming={false}
+                              className="font-body"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {!answering && activeAnswerDrafts.length > 1 && (
                       <div
@@ -2785,14 +2902,14 @@ export function LivePanel({
                       <div className="mt-5 flex flex-wrap items-center gap-1.5">
                         <SpeakControls
                           id={activeAnswerId}
-                          text={displayedAnswerText}
+                          text={parsedAnswer.liveAnswer}
                           onOpenTtsSettings={() => onOpenSettings("tts")}
                         />
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => void copyText(displayedAnswerText, "Copied")}
-                          title="Copy suggested answer"
+                          onClick={() => void copyText(parsedAnswer.liveAnswer, "Copied")}
+                          title="Copy live suggested answer"
                         >
                           <Copy size={14} strokeWidth={ICON_STROKE} />
                           <span className="font-body-strong">Copy</span>
@@ -2885,6 +3002,8 @@ export function LivePanel({
                       </div>
                     )}
                   </div>
+                    );
+                  })()
                 ) : answerCancelled ? (
                   <Notice
                     tone="info"

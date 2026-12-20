@@ -1378,14 +1378,42 @@ export function SettingsPanel({
                           sttProvider === "local-whisper" &&
                           settings.stt.model.endsWith(".en")
                             ? "English-only Whisper models always use English automatically."
-                            : 'Use "auto" to detect automatically, or an ISO code like "en" or "es".'
+                            : 'Select "English" for English interviews to prevent background noise from hallucinating foreign words, or "auto" for multilingual calls.'
                         }
                       >
-                        <DebouncedInput
-                          value={settings.stt.language}
-                          onCommit={(v) => void savePatch({ stt: { language: v || "auto" } })}
-                          placeholder="auto"
-                        />
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap gap-1.5">
+                            {[
+                              ["en", "English"],
+                              ["auto", "Auto-detect"],
+                              ["es", "Spanish"],
+                              ["fr", "French"],
+                              ["de", "German"],
+                              ["pt", "Portuguese"],
+                            ].map(([code, label]) => {
+                              const active = (settings.stt.language || "auto").toLowerCase() === code;
+                              return (
+                                <button
+                                  key={code}
+                                  type="button"
+                                  onClick={() => void savePatch({ stt: { language: code } })}
+                                  className={`rounded-full px-2.5 py-0.5 font-caption2 font-medium transition-colors ${FOCUS_RING} ${
+                                    active
+                                      ? "bg-accent-tint text-accent-text border border-accent-border"
+                                      : "bg-bg-elevated text-ink-secondary border border-transparent hover:text-ink-primary"
+                                  }`}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <DebouncedInput
+                            value={settings.stt.language}
+                            onCommit={(v) => void savePatch({ stt: { language: v || "auto" } })}
+                            placeholder="auto"
+                          />
+                        </div>
                       </Field>
                     </div>
                   </SettingGroup>
@@ -1672,8 +1700,9 @@ export function SettingsPanel({
                           })
                         }
                         options={[
-                          ["concise", "Concise (3–5 tight bullets, easy to read aloud)"],
-                          ["detailed", "Detailed (structured explanation with reasoning)"],
+                          ["concise", "Concise (1–3 simple / 3–5 technical sentences, speakable)"],
+                          ["balanced", "Balanced (speakable live answer + optional supporting notes)"],
+                          ["detailed", "Detailed (live answer + deeper trade-offs & CV examples)"],
                         ]}
                       />
                     </Field>

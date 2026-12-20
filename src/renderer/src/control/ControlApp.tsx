@@ -621,6 +621,13 @@ export function ControlApp(): JSX.Element {
           setLastFocus(e.text);
         }
       },
+      onRemoveTranscript: (segmentId) => st().removeTranscriptBySegmentId(segmentId),
+      onActiveQuestionChange: (q) => {
+        st().setActiveQuestionSnapshot(q);
+        if (q?.text) {
+          setLastFocus(q.text);
+        }
+      },
       onLevel: (speaker, level) => st().setAudioLevel(speaker, level),
       onChannelStatus: (status) => st().setAudioChannelStatus(status),
       onSegmentDiagnosticsChange: (diagnostics, counts) =>
@@ -647,6 +654,7 @@ export function ControlApp(): JSX.Element {
           sessionId: meta.sessionId,
           sessionGeneration: meta.sessionGeneration,
           question: meta.question,
+          questionId: meta.questionId,
           providerLabel: curSettings ? formatProviderLabel(curSettings) : "",
           shorter: meta.shorter,
           regenerate: meta.regenerate,
@@ -763,7 +771,10 @@ export function ControlApp(): JSX.Element {
       const systemActive = Boolean(st.audioChannelStatus?.systemActive);
       const userSpeaking = st.listening && micActive && st.micLevel > 0.015;
       const interviewerSpeaking = st.listening && systemActive && st.systemLevel > 0.015;
-      const resolvedQuestion = lastFocusRef.current || lastThem;
+      const resolvedQuestion = st.activeQuestion || lastFocusRef.current || lastThem;
+      const suppressedSegmentsCount = st.segmentDiagnostics.filter(
+        (d) => Boolean(d.suppressedReason),
+      ).length;
       const conversationState = deriveInterviewConversationState({
         sessionActive: st.sessionState === "active",
         listening: st.listening,
@@ -783,6 +794,7 @@ export function ControlApp(): JSX.Element {
         lastTranscriptRole:
           lastEntry?.speakerRole ?? (lastEntry?.speaker === "you" ? "you" : lastEntry ? "interviewer" : undefined),
         hasAudioError: Boolean(st.audioChannelStatus?.micError || st.audioChannelStatus?.systemError),
+        answerStale: st.answerStale,
       });
 
       window.eave.overlay.push({
@@ -809,7 +821,7 @@ export function ControlApp(): JSX.Element {
         sessionGeneration: st.sessionGeneration,
         sessionState: st.sessionState,
         conversationState,
-        questionSpeakerLabel: lastSpeakerLabel,
+        questionSpeakerLabel: st.activeQuestionSpeaker || lastSpeakerLabel,
         ...(lastConfidence ? { questionAttributionConfidence: lastConfidence } : {}),
         userSpeaking,
         interviewerSpeaking,
@@ -821,6 +833,11 @@ export function ControlApp(): JSX.Element {
         queuedSegments: st.segmentQueueCounts.queued,
         retryingSegments: st.segmentQueueCounts.retrying,
         failedSegments: st.segmentQueueCounts.failed,
+        suppressedSegmentsCount,
+        ...(st.activeQuestionId ? { activeQuestionId: st.activeQuestionId } : {}),
+        ...(st.answerQuestionId ? { answerQuestionId: st.answerQuestionId } : {}),
+        answerStale: st.answerStale,
+        questionIsFollowUp: st.activeQuestionIsFollowUp,
         recentTranscript: st.transcript.slice(-6).map((t) => ({
           id: t.id,
           role: t.speakerRole ?? (t.speaker === "you" ? "you" : "interviewer"),
@@ -856,9 +873,14 @@ export function ControlApp(): JSX.Element {
         state.sessionId !== prev.sessionId ||
         state.sessionGeneration !== prev.sessionGeneration ||
         state.sessionState !== prev.sessionState ||
+        state.activeQuestion !== prev.activeQuestion ||
+        state.activeQuestionId !== prev.activeQuestionId ||
+        state.answerQuestionId !== prev.answerQuestionId ||
+        state.answerStale !== prev.answerStale ||
         state.activeInterviewSession !== prev.activeInterviewSession ||
         state.audioChannelStatus !== prev.audioChannelStatus ||
         state.segmentQueueCounts !== prev.segmentQueueCounts ||
+        state.segmentDiagnostics !== prev.segmentDiagnostics ||
         prevUserSpeaking !== nextUserSpeaking ||
         prevIntSpeaking !== nextIntSpeaking;
 

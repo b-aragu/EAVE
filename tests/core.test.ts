@@ -20,6 +20,7 @@ import "./conversationThreads.test";
 import "./nvidiaNim.test";
 import "./markdownRendering.test";
 import "./liveInterviewAudioReliability.test";
+import "./liveInterviewStage2.test";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseInlineTokens, parseMarkdownBlocks, renderMarkdown } from "../src/renderer/src/lib/md";
@@ -842,13 +843,16 @@ test("buildPrompt distinguishes concise vs detailed style and omits blank contex
 
   base.behavior.answerStyle = "concise";
   const concise = buildPrompt(base, { requestId: "r1", history: [], focus: "Why this role?" });
-  assert.ok(concise.system.includes("3–5 short bullet points"));
+  assert.ok(concise.system.includes("Plain prose only") || concise.system.includes("3–5 short bullet points"));
   assert.ok(!concise.system.includes("background / resume"));
   assert.ok(!concise.system.includes("Conversation / role context"));
 
   base.behavior.answerStyle = "detailed";
   const detailed = buildPrompt(base, { requestId: "r2", history: [], focus: "Why this role?" });
-  assert.ok(detailed.system.includes("thorough, well-structured response"));
+  assert.ok(
+    detailed.system.includes("deeper notes, trade-offs") ||
+      detailed.system.includes("thorough, well-structured response"),
+  );
 });
 
 test("migratePrivacySettings defaults protectMainWindow on supported Windows while preserving explicit choices", () => {

@@ -1476,6 +1476,38 @@ export function LiveInterviewSetupPanel({
                           ? "Saves session summary and post-interview recap notes locally."
                           : "Saves summary, recap notes, and text Q&A transcript locally."}
                     </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-line-subtle">
+                      <label
+                        htmlFor="live-interview-language"
+                        className="font-body-strong text-ink-primary"
+                      >
+                        Interview language
+                      </label>
+                      <div className="min-w-0 w-full sm:min-w-[200px] sm:flex-1 sm:max-w-[300px]">
+                        <Select
+                          id="live-interview-language"
+                          value={settings.stt.language || "auto"}
+                          options={[
+                            ["en", "English (prevents foreign-noise switching)"],
+                            ["auto", "Auto-detect language"],
+                            ["es", "Spanish (es)"],
+                            ["fr", "French (fr)"],
+                            ["de", "German (de)"],
+                            ["pt", "Portuguese (pt)"],
+                            ["sw", "Swahili (sw)"],
+                            ["hi", "Hindi (hi)"],
+                            ["ar", "Arabic (ar)"],
+                          ]}
+                          onChange={(e) => {
+                            const language = e.target.value;
+                            void window.eave.settings
+                              .set({ stt: { language } })
+                              .then((next) => useStore.getState().setSettings(next))
+                              .catch(() => undefined);
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">

@@ -4,6 +4,7 @@ import {
   STT_PROVIDER_CATALOG,
   type RendererSettings,
   type Speaker,
+  type SttTranscribeResult,
 } from "../../../shared/types";
 import { encodeWav16 } from "./audioUtils";
 import { localWhisperTranscribe } from "./localWhisperClient";
@@ -20,14 +21,17 @@ export function createSyntheticTestWav(durationSec = 0.5, sampleRate = 16000): A
   return encodeWav16(samples, sampleRate);
 }
 
-/** Transcribe one finalized utterance (16 kHz mono) using the selected provider. */
-export async function transcribeUtterance(
+/**
+ * Transcribe one finalized utterance (16 kHz mono) and return full speech metadata
+ * (detected language, confidence, no_speech_prob, avg_logprob, compression_ratio).
+ */
+export async function transcribeUtteranceDetailed(
   settings: RendererSettings,
   _speaker: Speaker,
   samples16k: Float32Array,
   signal?: AbortSignal,
   meta?: TranscribeUtteranceMeta,
-): Promise<string> {
+): Promise<SttTranscribeResult> {
   if (signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
@@ -35,13 +39,14 @@ export async function transcribeUtterance(
   const { provider, model, language } = settings.stt;
 
   if (provider === "local-whisper") {
-    return localWhisperTranscribe(
+    const text = await localWhisperTranscribe(
       samples16k,
       model || "Xenova/whisper-tiny.en",
       language,
       signal,
       meta,
     );
+    return { text };
   }
 
   if (isCloudSttProvider(provider)) {
@@ -81,7 +86,7 @@ export async function transcribeUtterance(
           },
         );
       }
-      return res.text;
+      return res;
     } finally {
       signal?.removeEventListener("abort", onAbort);
     }
@@ -93,4 +98,16 @@ export async function transcribeUtterance(
   throw new Error(
     `Voice engine "${provider}" is not supported. Choose ${supported} in Settings.`,
   );
+}
+
+/** Transcribe one finalized utterance (16 kHz mono) using the selected provider. */
+export async function transcribeUtterance(
+  settings: RendererSettings,
+  speaker: Speaker,
+  samples16k: Float32Array,
+  signal?: AbortSignal,
+  meta?: TranscribeUtteranceMeta,
+): Promise<string> {
+  const res = await transcribeUtteranceDetailed(settings, speaker, samples16k, signal, meta);
+  return res.text;
 }

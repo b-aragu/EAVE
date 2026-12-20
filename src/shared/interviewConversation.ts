@@ -5,6 +5,15 @@ import type {
   UtteranceIntent,
 } from "./types";
 
+export interface ActiveQuestionSnapshot {
+  id: string;
+  text: string;
+  speakerLabel: string;
+  isFollowUp: boolean;
+  detectedAt: number;
+  status: "active" | "generating" | "answered" | "user-answering" | "superseded";
+}
+
 export interface UtteranceIntentAnalysis {
   intent: UtteranceIntent;
   isQuestion: boolean;
@@ -19,11 +28,17 @@ export interface UtteranceIntentAnalysis {
 const AUDIO_CHECK_RE =
   /^(?:can you hear me|hello[,!\s]+(?:can you hear|are you there|repeat again|anyone there)|are you there|testing(?:\s+one\s+two)?|can you qualify again|repeat again|say that again|could you repeat that)[?.!\s]*$/i;
 
+const INTERVIEWER_INTRO_RE =
+  /\b(?:my\s+name\s+is\s+[a-z]{2,20}(?:\s+[a-z]{2,20})?.*\b(?:ai\s+(?:recruiter|interviewer)|recruiter|interviewer)|i['’]m\s+(?:zara|zahra|[a-z]{2,20})[,\s]+(?:your\s+(?:ai\s+)?interviewer|an?\s+ai\s+(?:recruiter|interviewer)))\b/i;
+
 const GREETING_RE =
-  /^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|welcome\s+to|nice\s+to\s+meet\s+you|thank\s+you\s+for\s+joining|my\s+name\s+is\s+[a-z]{2,20}(?:\s+[a-z]{2,20})?.*\b(?:ai\s+(?:recruiter|interviewer)|recruiter|interviewer)\b)/i;
+  /^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|welcome\s+to|nice\s+to\s+meet\s+you|thank\s+you\s+for\s+joining)\b/i;
+
+const CLOSING_RE =
+  /^(?:thank you for (?:your time|speaking with me|joining today|interviewing)|that concludes our interview|we['’]ll be in touch|have a great (?:rest of your )?day|take care|bye(?:\s+bye)?|goodbye)\b/i;
 
 const ACKNOWLEDGEMENT_RE =
-  /^(?:yeah|yes|yep|ok|okay|right|sure|thanks|thank you|thank you very much|gracias|merci|got it|makes sense|uh huh|mm hmm|cool|alright|i see|sounds good|great|perfect|awesome|no problem|understood)[.!,?\s]*$/i;
+  /^(?:yeah|yes|yep|no|nope|ok|okay|right|sure|absolutely|definitely|thanks|thank you|thank you very much|gracias|merci|got it|makes sense|uh huh|mm hmm|cool|alright|i see|sounds good|great|perfect|awesome|no problem|understood|experience provides useful context(?:\s+\w+)?)[.!,?\s]*$/i;
 
 const QUESTION_STARTERS = [
   "what",
@@ -67,7 +82,10 @@ const QUESTION_STARTERS = [
 ];
 
 const FOLLOWUP_PREFIX_RE =
-  /^(?:what about|how about|and\s+(?:how|what|why|when)|follow[- ]?up|building on that|one more thing|can you elaborate|could you go deeper|why did you choose)\b/i;
+  /^(?:what about|how about|and\s+(?:how|what|why|when)|follow[- ]?up|building on that|one more thing|can you elaborate|could you go deeper|why did you choose|digging deeper|to follow up)\b/i;
+
+const CLARIFICATION_RE =
+  /^(?:could you clarify|can you clarify|just to clarify|just to confirm|did you mean|when you say)\b/i;
 
 const INCOMPLETE_TRAILING_RE =
   /\b(?:and|or|but|because|so|with|for|to|of|in|on|about|like|whether|regarding|especially|such as|when you|if you)[,\s]*$/i;
@@ -82,8 +100,8 @@ export function normalizeQuestionFingerprint(text: string): string {
 
 /**
  * Classifies an utterance beyond naive `?` / word-start matching:
- * separates real questions & follow-ups from greetings, acknowledgements,
- * audio checks, and incomplete trailing fragments.
+ * separates real questions, embedded prompt questions, clarifications & follow-ups
+ * from introductions, greetings, closings, acknowledgements, audio checks, and incomplete fragments.
  */
 export function analyzeUtteranceIntent(
   text: string,
@@ -99,7 +117,7 @@ export function analyzeUtteranceIntent(
 
   if (!raw || normalizedFingerprint.length === 0) {
     return {
-      intent: "acknowledgement",
+      intent: "noise",
       isQuestion: false,
       isFiller: true,
       isIncomplete: false,
@@ -158,6 +176,33 @@ export function analyzeUtteranceIntent(
   const wordCount = normalizedFingerprint.split(" ").filter(Boolean).length;
   const hasQuestionMark = raw.includes("?");
 
+  if (CLOSING_RE.test(raw) && !hasQuestionMark && wordCount <= 22) {
+    return {
+      intent: "closing",
+      isQuestion: false,
+      isFiller: true,
+      isIncomplete: false,
+      shouldAutoAnswer: false,
+      confidence: "high",
+      normalizedFingerprint,
+      reason: "Closing statement.",
+    };
+  }
+
+  // Interviewer self-introduction without an appended substantive question
+  if (INTERVIEWER_INTRO_RE.test(raw) && !hasQuestionMark && wordCount <= 28) {
+    return {
+      intent: "introduction",
+      isQuestion: false,
+      isFiller: true,
+      isIncomplete: false,
+      shouldAutoAnswer: false,
+      confidence: "high",
+      normalizedFingerprint,
+      reason: "Interviewer introduction.",
+    };
+  }
+
   // Greetings without an actual substantive question following them
   if (GREETING_RE.test(raw) && !hasQuestionMark && wordCount <= 18) {
     return {
@@ -168,7 +213,7 @@ export function analyzeUtteranceIntent(
       shouldAutoAnswer: false,
       confidence: "high",
       normalizedFingerprint,
-      reason: "Greeting or interviewer introduction.",
+      reason: "Greeting or pleasantry.",
     };
   }
 
@@ -189,15 +234,23 @@ export function analyzeUtteranceIntent(
   const startsWithQuestionCue = QUESTION_STARTERS.some(
     (cue) => lower.startsWith(cue + " ") || lower === cue,
   );
+  // Detects framing statement followed by an actual interview prompt
+  // e.g. "Experience provides useful context user. When reviewing a small code change, how do you check..."
   const containsEmbeddedPrompt =
-    /\b(?:could you|can you|would you|tell me about|walk me through|how would you|what is your experience|have you worked with|explain how)\b/i.test(
+    /\b(?:could you|can you|would you|tell me about|walk me through|how would you|how do you|what is your experience|have you worked with|explain how|describe a time|share an example)\b/i.test(
       raw,
     );
   const isFollowUp = FOLLOWUP_PREFIX_RE.test(raw);
+  const isClarification = CLARIFICATION_RE.test(raw);
 
-  if (hasQuestionMark || startsWithQuestionCue || containsEmbeddedPrompt || isFollowUp) {
-    // Even with `?`, ignore trivial single-word noise like "Yes?" or "Really?"
-    if (wordCount <= 2 && !startsWithQuestionCue && !isFollowUp) {
+  if (
+    hasQuestionMark ||
+    startsWithQuestionCue ||
+    containsEmbeddedPrompt ||
+    isFollowUp ||
+    isClarification
+  ) {
+    if (wordCount <= 2 && !startsWithQuestionCue && !isFollowUp && !isClarification) {
       return {
         intent: "acknowledgement",
         isQuestion: false,
@@ -210,9 +263,16 @@ export function analyzeUtteranceIntent(
       };
     }
 
-    const intent: UtteranceIntent = isFollowUp ? "follow-up" : "question";
-    const confidence: AttributionConfidence =
-      attributionUncertain ? "low" : hasQuestionMark || wordCount >= 5 ? "high" : "medium";
+    const intent: UtteranceIntent = isClarification
+      ? "clarification"
+      : isFollowUp
+        ? "follow-up"
+        : "question";
+    const confidence: AttributionConfidence = attributionUncertain
+      ? "low"
+      : hasQuestionMark || wordCount >= 5
+        ? "high"
+        : "medium";
 
     return {
       intent,
@@ -222,9 +282,11 @@ export function analyzeUtteranceIntent(
       shouldAutoAnswer: !attributionUncertain && confidence !== "low",
       confidence,
       normalizedFingerprint,
-      reason: isFollowUp
-        ? "Detected follow-up interview question."
-        : "Detected interview question or technical prompt.",
+      reason: isClarification
+        ? "Detected clarification question."
+        : isFollowUp
+          ? "Detected follow-up interview question."
+          : "Detected interview question or technical prompt.",
     };
   }
 
@@ -242,7 +304,7 @@ export function analyzeUtteranceIntent(
 
 /**
  * Derives the unified Live Interview conversation state from real audio activity,
- * transcription state, channel connectivity, active question, and answer state.
+ * transcription state, channel connectivity, active question, and answer freshness.
  * Shared across Main Window and Floating Overlay so both stay synchronized.
  */
 export function deriveInterviewConversationState(input: {
@@ -262,6 +324,7 @@ export function deriveInterviewConversationState(input: {
   retryingSegmentCount: number;
   lastTranscriptRole?: SpeakerRole;
   hasAudioError?: boolean;
+  answerStale?: boolean;
 }): InterviewConversationState {
   if (!input.sessionActive && !input.listening) {
     return "idle";
@@ -297,7 +360,7 @@ export function deriveInterviewConversationState(input: {
     return "transcription-error";
   }
 
-  if (input.hasAnswer) {
+  if (input.hasAnswer && !input.answerStale) {
     if (input.lastTranscriptRole === "you") {
       return "user-speaking";
     }
@@ -305,7 +368,7 @@ export function deriveInterviewConversationState(input: {
   }
 
   if (input.hasActiveQuestion) {
-    return input.lastTranscriptRole === "interviewer"
+    return input.lastTranscriptRole === "interviewer" || input.answerStale
       ? "question-detected"
       : "waiting-for-response";
   }
