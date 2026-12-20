@@ -104,6 +104,13 @@ const api: EaveApi = {
     cancelBenchmark: () => ipcRenderer.send(IPC.diagnosticsCancelBenchmark),
     onUpdated: (cb) => subscribe<DiagnosticsSnapshot>(IPC.diagnosticsUpdated, cb),
   },
+  systemAudio: {
+    getCapabilities: () => ipcRenderer.invoke(IPC.systemAudioGetCapabilities),
+    start: (captureId: string) => ipcRenderer.invoke(IPC.systemAudioStart, captureId),
+    stop: () => ipcRenderer.invoke(IPC.systemAudioStop),
+    onChunk: (cb) => subscribe(IPC.systemAudioChunk, cb),
+    onEnded: (cb) => subscribe(IPC.systemAudioEnded, cb),
+  },
   overlay: {
     toggle: () => ipcRenderer.send(IPC.overlayToggle),
     setVisible: (visible: boolean) => ipcRenderer.send(IPC.overlaySetVisible, visible),

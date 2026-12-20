@@ -11,6 +11,7 @@ import {
   type ConversationThread,
   type ConversationThreadSummary,
   type InputSource,
+  type LiveAudioSegmentDiagnostic,
   type LiveContextDeliveryStatus,
   type LiveInterviewContextSnapshot,
   type LlmErrorCategory,
@@ -143,6 +144,8 @@ interface EaveState {
   lastContextStatus: LiveContextDeliveryStatus | null;
   lastErrorCategory: LlmErrorCategory | null;
   audioChannelStatus: AudioChannelStatus | null;
+  segmentDiagnostics: LiveAudioSegmentDiagnostic[];
+  segmentQueueCounts: { queued: number; transcribing: number; retrying: number; failed: number };
   /** Optional selected index into activeAnswerDrafts for viewing earlier drafts (null = latest). */
   activeDraftIndex: number | null;
   /** Persistent Conversation workspace multi-thread state (T3 Chat model). */
@@ -184,6 +187,10 @@ interface EaveState {
   setLastContextStatus: (status: LiveContextDeliveryStatus | null) => void;
   setLastErrorCategory: (category: LlmErrorCategory | null) => void;
   setAudioChannelStatus: (status: AudioChannelStatus | null) => void;
+  setSegmentDiagnostics: (
+    diagnostics: LiveAudioSegmentDiagnostic[],
+    counts: { queued: number; transcribing: number; retrying: number; failed: number },
+  ) => void;
   setActiveDraftIndex: (idx: number | null) => void;
   setAudioLevel: (speaker: Speaker, level: number) => void;
   setMicCheck: (patch: Partial<SourceCheckState>) => void;
@@ -255,6 +262,8 @@ export const useStore = create<EaveState>()((set) => ({
   lastContextStatus: null,
   lastErrorCategory: null,
   audioChannelStatus: null,
+  segmentDiagnostics: [],
+  segmentQueueCounts: { queued: 0, transcribing: 0, retrying: 0, failed: 0 },
   activeDraftIndex: null,
   activeThreadId: null,
   activeThreadTitle: "New conversation",
@@ -371,6 +380,8 @@ export const useStore = create<EaveState>()((set) => ({
   setLastContextStatus: (lastContextStatus) => set({ lastContextStatus }),
   setLastErrorCategory: (lastErrorCategory) => set({ lastErrorCategory }),
   setAudioChannelStatus: (audioChannelStatus) => set({ audioChannelStatus }),
+  setSegmentDiagnostics: (segmentDiagnostics, segmentQueueCounts) =>
+    set({ segmentDiagnostics, segmentQueueCounts }),
   setActiveDraftIndex: (activeDraftIndex) => set({ activeDraftIndex }),
   setAudioLevel: (speaker, level) =>
     set(speaker === "you" ? { micLevel: level } : { systemLevel: level }),
@@ -556,6 +567,8 @@ export const useStore = create<EaveState>()((set) => ({
       lastContextStatus: null,
       lastErrorCategory: null,
       audioChannelStatus: null,
+      segmentDiagnostics: [],
+      segmentQueueCounts: { queued: 0, transcribing: 0, retrying: 0, failed: 0 },
       transcribing: false,
       error: null,
     }),

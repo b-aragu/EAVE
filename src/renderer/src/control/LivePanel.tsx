@@ -6,10 +6,16 @@ import {
   type LiveInterviewSessionRecord,
 } from "@shared/career";
 import type { FeedbackActionKind } from "@shared/feedback";
+import {
+  deriveInterviewConversationState,
+  formatConversationStateLabel,
+} from "@shared/interviewConversation";
 import type {
   ExperienceWorkspace,
   InputSource,
+  LiveAudioSegmentDiagnostic,
   LiveInterviewContextSnapshot,
+  SystemAudioBackendKind,
   TranscriptEntry,
 } from "@shared/types";
 import type { AnswerOptions } from "../lib/pipeline";
@@ -44,6 +50,7 @@ import {
   Copy,
   Edit,
   Eye,
+  Headphones,
   ICON_STROKE,
   Loader2,
   Mic,
@@ -119,7 +126,262 @@ interface Props {
   onEditAndResend?: (userMsgIndex: number, editedText: string) => void;
   onClear: () => void;
   onStartLiveInterview?: () => void | Promise<void>;
+  onRetryFailedSegments?: () => void;
+  onDiscardFailedSegment?: (segmentId: string) => void;
 }
+
+function formatSystemBackendShort(backend: SystemAudioBackendKind | undefined, active: boolean): string {
+  if (!active) {
+    if (backend === "disabled") return "Off (mic only)";
+    if (backend === "unavailable") return "Unavailable";
+    return "Disconnected";
+  }
+  switch (backend) {
+    case "pipewire-loopback":
+      return "PipeWire loopback (audio only)";
+    case "pulseaudio-monitor":
+      return "PulseAudio monitor";
+    case "display-media":
+      return "Browser loopback";
+    default:
+      return "Connected";
+  }
+}
+
+/**
+ * Isolated leaf strip displaying unified Live Interview conversation state,
+ * honest capture channel status, failed-segment recovery, and safe diagnostics toggle.
+ */
+const LiveCaptureStatusStrip = memo(function LiveCaptureStatusStrip({
+  micEnabled,
+  systemEnabled,
+  answering,
+  hasAnswer,
+  hasActiveQuestion,
+  lastTranscriptRole,
+  onRetryFailedSegments,
+  onDiscardFailedSegment,
+  onOpenAudioSettings,
+}: {
+  micEnabled: boolean;
+  systemEnabled: boolean;
+  answering: boolean;
+  hasAnswer: boolean;
+  hasActiveQuestion: boolean;
+  lastTranscriptRole?: "you" | "interviewer" | "other" | "unknown";
+  onRetryFailedSegments?: () => void;
+  onDiscardFailedSegment?: (segmentId: string) => void;
+  onOpenAudioSettings: () => void;
+}): JSX.Element {
+  const sessionState = useStore((s) => s.sessionState);
+  const listening = useStore((s) => s.listening);
+  const audioChannelStatus = useStore((s) => s.audioChannelStatus);
+  const micLevel = useStore((s) => s.micLevel);
+  const systemLevel = useStore((s) => s.systemLevel);
+  const segmentDiagnostics = useStore((s) => s.segmentDiagnostics);
+  const queueCounts = useStore((s) => s.segmentQueueCounts);
+  const [diagOpen, setDiagOpen] = useState(false);
+
+  const micActive = Boolean(audioChannelStatus?.micActive);
+  const systemActive = Boolean(audioChannelStatus?.systemActive);
+  const hasAudioError = Boolean(audioChannelStatus?.micError || audioChannelStatus?.systemError);
+
+  const conversationState = deriveInterviewConversationState({
+    sessionActive: sessionState === "active",
+    listening,
+    micActive,
+    systemActive,
+    micEnabled,
+    systemEnabled,
+    micLevel,
+    systemLevel,
+    answering,
+    hasAnswer,
+    hasActiveQuestion,
+    activeTranscriptions: queueCounts.transcribing + queueCounts.queued,
+    failedSegmentCount: queueCounts.failed,
+    retryingSegmentCount: queueCounts.retrying,
+    lastTranscriptRole,
+    hasAudioError,
+  });
+
+  const stateToneClass =
+    conversationState === "capture-disconnected" || conversationState === "transcription-error"
+      ? "bg-state-error-soft text-state-error"
+      : conversationState === "interviewer-speaking" ||
+          conversationState === "question-detected" ||
+          conversationState === "answer-ready"
+        ? "bg-accent-tint text-accent-text"
+        : conversationState === "user-speaking" || conversationState === "listening"
+          ? "bg-state-success-soft text-state-success"
+          : "bg-bg-elevated text-ink-secondary";
+
+  const failedRows = segmentDiagnostics.filter((d) => d.status === "failed");
+
+  return (
+    <div className="mx-4 mb-2 space-y-1.5" data-testid="live-capture-status-strip">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-line-subtle bg-bg-subtle px-2.5 py-1.5 font-caption2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span
+            data-testid="live-conversation-state-badge"
+            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium ${stateToneClass}`}
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+            <span>{formatConversationStateLabel(conversationState)}</span>
+          </span>
+
+          <span
+            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 ${
+              micActive ? "bg-state-success-soft text-state-success" : "text-ink-muted"
+            }`}
+            title={audioChannelStatus?.micDeviceLabel || "Microphone"}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${micActive ? "bg-state-success" : "bg-ink-muted/50"}`}
+              aria-hidden="true"
+            />
+            <span>Mic: {micActive ? "On" : micEnabled ? "Waiting" : "Off"}</span>
+          </span>
+
+          <span
+            data-testid="live-system-audio-pill"
+            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 ${
+              systemActive
+                ? "bg-accent-tint text-accent-text"
+                : "bg-state-warning-soft text-state-warning"
+            }`}
+            title={
+              audioChannelStatus?.systemError ||
+              audioChannelStatus?.systemSourceLabel ||
+              "System / call audio status"
+            }
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${systemActive ? "bg-accent" : "bg-state-warning"}`}
+              aria-hidden="true"
+            />
+            <span>
+              Call audio:{" "}
+              {formatSystemBackendShort(audioChannelStatus?.systemBackend, systemActive)}
+            </span>
+          </span>
+
+          {(queueCounts.retrying > 0 || queueCounts.queued > 0) && (
+            <span className="inline-flex items-center gap-1 rounded bg-accent-tint px-1.5 py-0.5 text-accent-text">
+              <Loader2 size={10} className="animate-spin" aria-hidden="true" />
+              <span>
+                {queueCounts.retrying > 0
+                  ? `Retrying (${queueCounts.retrying})`
+                  : `Queued (${queueCounts.queued})`}
+              </span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!systemActive && (
+            <button
+              type="button"
+              onClick={onOpenAudioSettings}
+              className={`rounded px-1.5 py-0.5 text-state-warning hover:underline ${FOCUS_RING}`}
+            >
+              Audio setup
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="live-diagnostics-toggle"
+            aria-expanded={diagOpen}
+            onClick={() => setDiagOpen((v) => !v)}
+            className={`rounded px-1.5 py-0.5 text-ink-muted hover:bg-bg-hover hover:text-ink-primary ${FOCUS_RING}`}
+          >
+            Diagnostics{segmentDiagnostics.length > 0 ? ` (${segmentDiagnostics.length})` : ""}
+          </button>
+        </div>
+      </div>
+
+      {queueCounts.failed > 0 && (
+        <div
+          data-testid="live-failed-segments-bar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-state-error-border bg-state-error-soft px-2.5 py-1.5 font-caption2 text-state-error"
+        >
+          <span>
+            {queueCounts.failed} audio segment{queueCounts.failed === 1 ? "" : "s"} failed to transcribe
+            {failedRows[failedRows.length - 1]?.failureCategory
+              ? ` (${failedRows[failedRows.length - 1].failureCategory})`
+              : ""}
+            . Audio preserved for retry.
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onRetryFailedSegments && (
+              <Button variant="secondary" size="xs" onClick={onRetryFailedSegments}>
+                <RotateCcw size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>Retry failed</span>
+              </Button>
+            )}
+            {onDiscardFailedSegment && failedRows[0] && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  for (const row of failedRows) onDiscardFailedSegment(row.segmentId);
+                }}
+              >
+                <span>Discard</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {diagOpen && (
+        <div
+          data-testid="live-diagnostics-drawer"
+          className="max-h-48 overflow-auto rounded-md border border-line-subtle bg-bg-surface p-2 font-caption2"
+        >
+          {segmentDiagnostics.length === 0 ? (
+            <p className="text-ink-muted">
+              No audio segments captured in this session yet. Metadata only (never raw audio, keys, or private text).
+            </p>
+          ) : (
+            <div className="space-y-1">
+              {[...segmentDiagnostics]
+                .slice(-12)
+                .reverse()
+                .map((d: LiveAudioSegmentDiagnostic) => (
+                  <div
+                    key={d.segmentId}
+                    className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded bg-bg-subtle px-2 py-1 font-mono text-[10.5px] text-ink-secondary"
+                  >
+                    <span className="font-semibold text-ink-primary">{d.sourceChannel}</span>
+                    <span>{d.status}</span>
+                    <span>{(d.durationMs / 1000).toFixed(1)}s</span>
+                    <span>{Math.round(d.byteSize / 1024)}KB</span>
+                    <span>{d.sttProvider}</span>
+                    {d.latencyMs !== null && <span>{d.latencyMs}ms</span>}
+                    {d.retryCount > 0 && <span>retries:{d.retryCount}</span>}
+                    {d.speakerRole && (
+                      <span>
+                        role:{d.speakerRole}
+                        {d.attributionConfidence ? `(${d.attributionConfidence})` : ""}
+                      </span>
+                    )}
+                    {d.utteranceIntent && <span>intent:{d.utteranceIntent}</span>}
+                    {d.suppressedReason && (
+                      <span className="text-state-warning">filtered:{d.suppressedReason}</span>
+                    )}
+                    {d.failureCategory && (
+                      <span className="text-state-error">err:{d.failureCategory}</span>
+                    )}
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
 
 /**
  * Isolated leaf component for high-frequency mic/system level dots so 23Hz audio
@@ -325,44 +587,100 @@ const TranscriptRow = memo(function TranscriptRow({
   modKey: string;
   onAnswerText: (text: string, opts?: AnswerOptions) => void;
 }): JSX.Element {
-  const isThem = entry.speaker === "them";
   const isManual = entry.source === "manual";
-  const canAnswerTurn = isThem || isManual;
-  const isPastQuestion = canAnswerTurn && !isActiveQuestion && looksLikeQuestion(entry.text);
-  const speakerLabel = isLiveInterview
-    ? isThem
-      ? "Interviewer"
-      : isManual
-        ? "You · Typed"
-        : entry.source === "live"
-          ? "You · Mic"
-          : "You"
-    : isThem
-      ? "Them"
-      : isManual
-        ? "You · Asked"
-        : "You";
+  const resolvedRole =
+    entry.speakerRole ?? (entry.speaker === "them" ? (isLiveInterview ? "interviewer" : "other") : "you");
+  const isInterviewer = resolvedRole === "interviewer" || resolvedRole === "other";
+  const isUnknown = resolvedRole === "unknown";
+  const isUser = resolvedRole === "you";
+  const isFiller = Boolean(entry.isFiller) && !isActiveQuestion;
+  const canAnswerTurn = isInterviewer || isManual;
+  const isPastQuestion =
+    canAnswerTurn && !isActiveQuestion && !isFiller && (entry.isQuestion ?? looksLikeQuestion(entry.text));
+
+  const speakerLabel =
+    entry.participantLabel ||
+    (isLiveInterview
+      ? isInterviewer
+        ? "Interviewer"
+        : isUnknown
+          ? "Speaker uncertain"
+          : isManual
+            ? "You · Typed"
+            : "You"
+      : isInterviewer
+        ? "Them"
+        : isUnknown
+          ? "Speaker uncertain"
+          : isManual
+            ? "You · Asked"
+            : "You");
+
+  if (isFiller && isLiveInterview) {
+    return (
+      <article
+        className={`transcript-item mb-1.5 flex items-baseline gap-2 px-1 font-caption2 text-ink-muted opacity-80 ${
+          isUser ? "justify-end" : "justify-start"
+        }`}
+        data-speaker-role={resolvedRole}
+        data-filler="true"
+      >
+        <span className="font-medium">{speakerLabel}</span>
+        <span className="italic truncate max-w-[78%]" title={entry.text}>
+          {entry.text}
+        </span>
+        <span className="tabular-nums opacity-70">{formatTime(entry.ts)}</span>
+      </article>
+    );
+  }
 
   return (
-    <article className="transcript-item group mb-3.5">
-      <div className="mb-1 flex items-center gap-2 font-caption1 text-ink-muted">
-        <span className={canAnswerTurn ? "font-body-strong text-ink-secondary" : ""}>
-          {speakerLabel}
+    <article
+      className={`transcript-item group mb-3 flex flex-col ${
+        isUser ? "items-end" : "items-start"
+      }`}
+      data-speaker-role={resolvedRole}
+    >
+      <div className={`mb-1 flex w-full items-center gap-2 font-caption1 text-ink-muted ${isUser ? "justify-end" : ""}`}>
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-caption2 font-semibold ${
+            isInterviewer
+              ? "bg-accent-tint text-accent-text"
+              : isUnknown
+                ? "bg-state-warning-soft text-state-warning"
+                : "bg-state-success-soft text-state-success"
+          }`}
+          title={entry.attributionReason}
+        >
+          {isInterviewer ? (
+            <Headphones size={11} strokeWidth={1.8} aria-hidden="true" />
+          ) : isUser ? (
+            <Mic size={11} strokeWidth={1.8} aria-hidden="true" />
+          ) : null}
+          <span>{speakerLabel}</span>
         </span>
-        <span className="tabular-nums opacity-80">{formatTime(entry.ts)}</span>
+        {isUnknown && (
+          <span
+            className="rounded border border-dashed border-state-warning-border px-1.5 py-0.5 font-caption2 text-state-warning"
+            title={entry.attributionReason || "Speaker could not be verified safely."}
+          >
+            Uncertain
+          </span>
+        )}
+        <span className="tabular-nums opacity-75">{formatTime(entry.ts)}</span>
         {canAnswerTurn && !isActiveQuestion && (
           <Tooltip label={`Generate answer for this remark (${modKey}+Enter)`}>
             <button
               type="button"
               onClick={() =>
                 onAnswerText(entry.text, {
-                  focusRole: isThem ? "other" : "user",
-                  focusSource: (entry.source ?? (isThem ? "live" : "manual")) as InputSource,
+                  focusRole: isInterviewer ? "other" : "user",
+                  focusSource: (entry.source ?? (isInterviewer ? "live" : "manual")) as InputSource,
                   action: "answer",
                 })
               }
               disabled={answering}
-              className={`ml-auto rounded px-1.5 py-0.5 font-caption2 font-medium text-accent-text transition-colors hover:bg-accent-tint hover:text-accent-text disabled:opacity-30 ${FOCUS_RING}`}
+              className={`ml-auto rounded px-1.5 py-0.5 font-caption2 font-medium text-accent-text transition-colors hover:bg-accent-tint disabled:opacity-30 ${FOCUS_RING}`}
             >
               Answer
             </button>
@@ -371,16 +689,23 @@ const TranscriptRow = memo(function TranscriptRow({
       </div>
 
       {isActiveQuestion ? (
-        <div className="mt-1.5 rounded-lg bg-accent-tint px-3 py-2.5">
-          <div className="mb-0.5 font-caption2 font-medium text-accent-text">Question</div>
+        <div className="w-full rounded-xl border border-accent-border border-l-4 border-l-accent bg-accent-tint/80 px-3.5 py-2.5 shadow-sm">
+          <div className="mb-1 flex items-center gap-1.5 font-caption2 font-semibold text-accent-text">
+            <span className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse-soft" aria-hidden="true" />
+            <span>Active question · {speakerLabel}</span>
+          </div>
           <p className="break-words font-body leading-[1.55] text-ink-primary">{entry.text}</p>
         </div>
       ) : (
         <p
-          className={`break-words font-body leading-[1.58] ${
-            isPastQuestion
-              ? "border-l-2 border-accent-border pl-2.5 text-ink-secondary"
-              : "text-ink-muted"
+          className={`max-w-[90%] break-words rounded-xl px-3.5 py-2.5 font-body leading-[1.56] ${
+            isUnknown
+              ? "border border-dashed border-state-warning-border bg-state-warning-soft/75 text-ink-primary"
+              : isUser
+                ? "border border-state-success/30 border-r-2 border-r-state-success bg-state-success-soft/55 text-ink-primary"
+                : isPastQuestion
+                  ? "border border-accent-border/50 border-l-2 border-l-accent bg-accent-tint/35 text-ink-primary"
+                  : "border border-line-subtle border-l-2 border-l-accent-border bg-bg-subtle text-ink-primary"
           }`}
         >
           {entry.text}
@@ -420,6 +745,8 @@ export function LivePanel({
   onEditAndResend,
   onClear,
   onStartLiveInterview,
+  onRetryFailedSegments,
+  onDiscardFailedSegment,
 }: Props): JSX.Element {
   const settings = useStore((s) => s.settings);
   const conversationThreads = useStore((s) => s.conversationThreads);
@@ -1836,6 +2163,25 @@ export function LivePanel({
             </div>
           </div>
 
+          {!isInterviewMode && isLiveInterviewMode && (
+            <LiveCaptureStatusStrip
+              micEnabled={micEnabled}
+              systemEnabled={systemEnabled}
+              answering={answering}
+              hasAnswer={Boolean(answer.trim())}
+              hasActiveQuestion={Boolean(activeQuestionText.trim())}
+              lastTranscriptRole={
+                transcript.length > 0
+                  ? transcript[transcript.length - 1].speakerRole ??
+                    (transcript[transcript.length - 1].speaker === "them" ? "interviewer" : "you")
+                  : undefined
+              }
+              onRetryFailedSegments={onRetryFailedSegments}
+              onDiscardFailedSegment={onDiscardFailedSegment}
+              onOpenAudioSettings={() => onOpenSettings("audio")}
+            />
+          )}
+
           {!isInterviewMode && isLiveInterviewMode && lockedLiveContext && (
             <div className="mx-4 mb-2 rounded-md border border-accent-border bg-bg-subtle px-2.5 py-2 font-caption2 text-ink-secondary">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2257,7 +2603,11 @@ export function LivePanel({
           <div className="flex shrink-0 items-center justify-between gap-3 px-4 pb-2 pt-3.5 sm:px-6 min-[860px]:px-7">
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="shrink-0 font-caption1 font-medium text-ink-muted">
-                {isInterviewMode ? "Interviewer Assessment" : "Suggested answer"}
+                {isInterviewMode
+                  ? "Interviewer Assessment"
+                  : isLiveInterviewMode
+                    ? "Suggested answer (Eave — not spoken)"
+                    : "Suggested answer"}
               </h2>
               {!isInterviewMode && previousAnswers.length > 0 && (answer || answering) && (
                 <span className="shrink-0 rounded-full bg-accent-tint px-2 py-0.5 font-caption2 font-medium text-accent-text">

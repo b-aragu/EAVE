@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatAudioFeedback, sanitizeErrorText } from "@shared/feedback";
-import { AudioProbe, formatAudioError, listMicrophoneDevices } from "../lib/audio";
+import type { SystemAudioCapabilities } from "@shared/types";
+import {
+  AudioProbe,
+  formatAudioError,
+  getSystemAudioCapabilities,
+  listMicrophoneDevices,
+} from "../lib/audio";
 import { feedback } from "../lib/feedbackService";
 import { useStore, type CheckStatus } from "../store";
 import { Headphones, ICON_STROKE, Mic, Square } from "./icons";
@@ -23,6 +29,7 @@ export function AudioCheck(): JSX.Element {
   const setSystemCheck = useStore((s) => s.setSystemCheck);
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
   const [testingMic, setTestingMic] = useState(false);
   const [testingSystem, setTestingSystem] = useState(false);
   const micProbeRef = useRef<AudioProbe | null>(null);
@@ -39,6 +46,7 @@ export function AudioCheck(): JSX.Element {
 
   useEffect(() => {
     void refreshDevices();
+    void getSystemAudioCapabilities().then(setSysCaps).catch(() => undefined);
     const handler = (): void => {
       void refreshDevices();
     };
@@ -310,7 +318,10 @@ export function AudioCheck(): JSX.Element {
                 <StatusBadge status={systemCheck.status} />
               </div>
               <p className="mt-0.5 font-caption1 leading-snug text-ink-secondary">
-                Captures other participants (Them) from Zoom, Google Meet, or Teams.
+                Captures other participants (Interviewer) from Zoom, Google Meet, Teams, or browser audio.
+                {sysCaps?.available && !sysCaps.requiresScreenSharePrompt
+                  ? " Uses native audio-only loopback — no screen sharing required."
+                  : ""}
               </p>
             </div>
           </div>
@@ -336,7 +347,10 @@ export function AudioCheck(): JSX.Element {
 
         <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
           <span className="font-caption1 text-ink-muted">
-            Source: {systemCheck.sourceLabel || "System call audio (requested when testing)"}
+            Source:{" "}
+            {systemCheck.sourceLabel ||
+              sysCaps?.sourceLabel ||
+              "System call audio (requested when testing)"}
           </span>
           <LevelMeter level={systemCheck.level} active={testingSystem} label="Call level" />
         </div>
@@ -383,8 +397,10 @@ export function AudioCheck(): JSX.Element {
           </li>
           <li>
             <span className="font-medium text-ink-secondary">No system / call audio:</span> Play
-            audio in your call or browser while testing. On Linux Wayland, select the screen/window
-            with audio sharing enabled in the portal prompt.
+            audio in your call or browser while testing.{" "}
+            {sysCaps?.available && !sysCaps.requiresScreenSharePrompt
+              ? `On this Linux host, Eave uses ${sysCaps.sourceLabel} directly with no screen sharing prompt.`
+              : "On Linux Wayland without PipeWire utilities, install pipewire-bin (pw-record) to avoid screen-sharing prompts."}
           </li>
           <li>
             <span className="font-medium text-ink-secondary">Incorrect input device:</span> Choose

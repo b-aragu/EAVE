@@ -141,6 +141,7 @@ import {
 } from "./diagnostics";
 import { createCloudSttCoordinator, transcribeCloud } from "./stt";
 import { localWhisperManager, registerWhisperUserDataDirResolver } from "./stt/localWhisperManager";
+import { LinuxSystemAudioManager } from "./audio/linuxSystemAudio";
 import { mainTtsService } from "./tts";
 import { localKokoroManager, registerKokoroUserDataDirResolver } from "./tts/localKokoroManager";
 import { getPlatformInfo } from "./platform";
@@ -273,9 +274,11 @@ let benchmarkController: AbortController | null = null;
 let lastOverlayPayload: OverlaySyncPayload | null = null;
 let latestOverlayGeneration = 0;
 let ipcRegistered = false;
+const systemAudioManager = new LinuxSystemAudioManager();
 
-/** Aborts all active LLM streams, summary requests, cloud STT jobs, interview requests, and benchmarks cleanly (e.g., on app shutdown). */
+/** Aborts all active LLM streams, summary requests, cloud STT jobs, interview requests, native audio capture, and benchmarks cleanly (e.g., on app shutdown). */
 export function abortAllActiveLlmStreams(): void {
+  systemAudioManager.stop("app-shutdown");
   sttCoordinator.abortAll();
   localWhisperManager.shutdown();
   mainTtsService.abortAll();
@@ -420,7 +423,12 @@ export function registerIpc(): void {
     }
     const sttConsent = evaluateCloudSttExternalConsent(getSettings(), getCareerProfile(), valid);
     if (sttConsent.action === "block") {
-      return { text: "", error: sttConsent.message };
+      return {
+        text: "",
+        errorCategory: "consent-blocked",
+        retryable: false,
+        error: sttConsent.message,
+      };
     }
     const sender = e.sender;
     if (valid.sessionGeneration !== undefined) {
@@ -561,6 +569,43 @@ export function registerIpc(): void {
     if (!isTrustedSender(e, ["control"])) return;
     const id = typeof requestId === "string" ? requestId.trim() : undefined;
     localWhisperManager.cancelTranscribe(id || undefined);
+  });
+
+  // ---- native Linux system audio loopback (control window ONLY — no screen share prompt) ----
+  ipcMain.handle(IPC.systemAudioGetCapabilities, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return systemAudioManager.getCapabilities();
+  });
+
+  ipcMain.handle(IPC.systemAudioStart, (e, captureId: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const id = typeof captureId === "string" && captureId.trim() ? captureId.trim().slice(0, 128) : "sys-loopback";
+    const sender = e.sender;
+    const onDestroyed = (): void => {
+      systemAudioManager.stop("sender-destroyed");
+    };
+    sender.once("destroyed", onDestroyed);
+    return systemAudioManager.start({
+      captureId: id,
+      onChunk: (ev) => {
+        if (sender.isDestroyed()) {
+          systemAudioManager.stop("sender-destroyed");
+          return;
+        }
+        safeSendToWebContents(sender, IPC.systemAudioChunk, ev);
+      },
+      onEnded: (ev) => {
+        if (!sender.isDestroyed()) {
+          sender.removeListener("destroyed", onDestroyed);
+          safeSendToWebContents(sender, IPC.systemAudioEnded, ev);
+        }
+      },
+    });
+  });
+
+  ipcMain.handle(IPC.systemAudioStop, (e) => {
+    assertTrustedSender(e, ["control"]);
+    systemAudioManager.stop("client-stop");
   });
 
   // ---- text-to-speech (control window only) ----

@@ -17,6 +17,9 @@ import {
   resolveConversationPersona,
 } from "@shared/workspace";
 import {
+  deriveInterviewConversationState,
+} from "@shared/interviewConversation";
+import {
   formatAudioFeedback,
   sanitizeErrorText,
   type FeedbackActionKind,
@@ -609,10 +612,19 @@ export function ControlApp(): JSX.Element {
       },
       onTranscript: (e) => {
         st().addTranscript(e);
-        if (e.speaker === "them" || e.source === "manual") setLastFocus(e.text);
+        if (
+          e.source === "manual" ||
+          e.speakerRole === "interviewer" ||
+          e.speakerRole === "other" ||
+          (!e.speakerRole && e.speaker === "them")
+        ) {
+          setLastFocus(e.text);
+        }
       },
       onLevel: (speaker, level) => st().setAudioLevel(speaker, level),
       onChannelStatus: (status) => st().setAudioChannelStatus(status),
+      onSegmentDiagnosticsChange: (diagnostics, counts) =>
+        st().setSegmentDiagnostics([...diagnostics], counts),
       onAllSourcesDisconnected: () => {
         st().setListening(false);
         feedback.toast("Audio input disconnected — listening paused", {
@@ -730,18 +742,55 @@ export function ControlApp(): JSX.Element {
         return;
       }
       let lastThem = "";
+      let lastSpeakerLabel = st.sessionContext.liveInterviewContext?.interviewerName?.trim() || "Interviewer";
+      let lastConfidence = undefined as ("high" | "medium" | "low" | undefined);
+      let lastEntry = undefined as (typeof st.transcript)[number] | undefined;
       for (let i = st.transcript.length - 1; i >= 0; i--) {
-        if (st.transcript[i].speaker === "them") {
-          lastThem = st.transcript[i].text;
+        const entry = st.transcript[i];
+        if (i === st.transcript.length - 1) lastEntry = entry;
+        const isInterviewer =
+          entry.speakerRole === "interviewer" ||
+          entry.speakerRole === "other" ||
+          (!entry.speakerRole && entry.speaker === "them");
+        if (isInterviewer) {
+          lastThem = entry.text;
+          lastSpeakerLabel = entry.participantLabel || lastSpeakerLabel;
+          lastConfidence = entry.attributionConfidence;
           break;
         }
       }
+      const micActive = Boolean(st.audioChannelStatus?.micActive);
+      const systemActive = Boolean(st.audioChannelStatus?.systemActive);
+      const userSpeaking = st.listening && micActive && st.micLevel > 0.015;
+      const interviewerSpeaking = st.listening && systemActive && st.systemLevel > 0.015;
+      const resolvedQuestion = lastFocusRef.current || lastThem;
+      const conversationState = deriveInterviewConversationState({
+        sessionActive: st.sessionState === "active",
+        listening: st.listening,
+        micActive,
+        systemActive,
+        micEnabled: Boolean(s?.capture?.micEnabled),
+        systemEnabled: Boolean(s?.capture?.systemEnabled),
+        micLevel: st.micLevel,
+        systemLevel: st.systemLevel,
+        answering: st.answering,
+        hasAnswer: Boolean(st.answer.trim()),
+        hasActiveQuestion: Boolean(resolvedQuestion.trim()),
+        activeTranscriptions:
+          st.segmentQueueCounts.transcribing + st.segmentQueueCounts.queued,
+        failedSegmentCount: st.segmentQueueCounts.failed,
+        retryingSegmentCount: st.segmentQueueCounts.retrying,
+        lastTranscriptRole:
+          lastEntry?.speakerRole ?? (lastEntry?.speaker === "you" ? "you" : lastEntry ? "interviewer" : undefined),
+        hasAudioError: Boolean(st.audioChannelStatus?.micError || st.audioChannelStatus?.systemError),
+      });
+
       window.eave.overlay.push({
         listening: st.listening,
         transcribing: st.transcribing,
         status: st.status,
         error: st.error,
-        lastQuestion: lastFocusRef.current || lastThem,
+        lastQuestion: resolvedQuestion,
         answer: st.answer,
         answering: st.answering,
         provider: s ? `${s.llm.provider} · ${s.stt.provider}` : "",
@@ -759,12 +808,41 @@ export function ControlApp(): JSX.Element {
         sessionId: st.sessionId,
         sessionGeneration: st.sessionGeneration,
         sessionState: st.sessionState,
+        conversationState,
+        questionSpeakerLabel: lastSpeakerLabel,
+        ...(lastConfidence ? { questionAttributionConfidence: lastConfidence } : {}),
+        userSpeaking,
+        interviewerSpeaking,
+        micActive,
+        systemActive,
+        ...(st.audioChannelStatus?.systemBackend
+          ? { systemBackend: st.audioChannelStatus.systemBackend }
+          : {}),
+        queuedSegments: st.segmentQueueCounts.queued,
+        retryingSegments: st.segmentQueueCounts.retrying,
+        failedSegments: st.segmentQueueCounts.failed,
+        recentTranscript: st.transcript.slice(-6).map((t) => ({
+          id: t.id,
+          role: t.speakerRole ?? (t.speaker === "you" ? "you" : "interviewer"),
+          label:
+            t.participantLabel ??
+            (t.speaker === "you" ? "You" : "Interviewer"),
+          text: t.text,
+          ts: t.ts,
+          ...(t.isQuestion !== undefined ? { isQuestion: t.isQuestion } : {}),
+          ...(t.attributionConfidence ? { confidence: t.attributionConfidence } : {}),
+        })),
       });
     };
 
     buildAndPush();
 
     const unsub = useStore.subscribe((state, prev) => {
+      const prevUserSpeaking = prev.listening && Boolean(prev.audioChannelStatus?.micActive) && prev.micLevel > 0.015;
+      const nextUserSpeaking = state.listening && Boolean(state.audioChannelStatus?.micActive) && state.micLevel > 0.015;
+      const prevIntSpeaking = prev.listening && Boolean(prev.audioChannelStatus?.systemActive) && prev.systemLevel > 0.015;
+      const nextIntSpeaking = state.listening && Boolean(state.audioChannelStatus?.systemActive) && state.systemLevel > 0.015;
+
       const structuralChanged =
         state.listening !== prev.listening ||
         state.transcribing !== prev.transcribing ||
@@ -778,7 +856,11 @@ export function ControlApp(): JSX.Element {
         state.sessionId !== prev.sessionId ||
         state.sessionGeneration !== prev.sessionGeneration ||
         state.sessionState !== prev.sessionState ||
-        state.activeInterviewSession !== prev.activeInterviewSession;
+        state.activeInterviewSession !== prev.activeInterviewSession ||
+        state.audioChannelStatus !== prev.audioChannelStatus ||
+        state.segmentQueueCounts !== prev.segmentQueueCounts ||
+        prevUserSpeaking !== nextUserSpeaking ||
+        prevIntSpeaking !== nextIntSpeaking;
 
       if (structuralChanged) {
         if (flushTimer) {
@@ -1996,6 +2078,10 @@ export function ControlApp(): JSX.Element {
             onToggleTemporaryChat={() => void handleToggleTemporaryChat()}
             onEditAndResend={handleEditAndResend}
             onStartLiveInterview={start}
+            onRetryFailedSegments={() => void pipelineRef.current?.retryFailedSegments()}
+            onDiscardFailedSegment={(segmentId) =>
+              pipelineRef.current?.discardFailedSegment(segmentId)
+            }
             onClear={() => {
               const cur = useStore.getState();
               const isInterview =

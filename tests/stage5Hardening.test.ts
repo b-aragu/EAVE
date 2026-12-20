@@ -428,7 +428,7 @@ test("Stage 5: Pipeline bounds concurrent live transcriptions and forwards Abort
   await pipeline.startSession({ withAudio: true });
   assert.ok(capturedOnUtterance);
 
-  // Burst 6 utterances simultaneously -> cap should hold concurrency at MAX_INFLIGHT_TRANSCRIPTIONS (3)
+  // Burst 6 utterances simultaneously -> concurrency capped at MAX_INFLIGHT_TRANSCRIPTIONS (3), remaining 3 queued cleanly (never silently dropped)
   for (let i = 0; i < 6; i += 1) {
     capturedOnUtterance!("you", new Float32Array(1600));
   }
@@ -436,8 +436,11 @@ test("Stage 5: Pipeline bounds concurrent live transcriptions and forwards Abort
 
   assert.equal(maxInFlight, MAX_INFLIGHT_TRANSCRIPTIONS);
   assert.equal(sawSignalCount, MAX_INFLIGHT_TRANSCRIPTIONS);
-  assert.equal(pipeline.getSessionSnapshot().diagnostics.rejectedStaleResults, 3);
+  const queuedDiag = pipeline.getSegmentDiagnostics().filter((d) => d.status === "queued");
+  assert.equal(queuedDiag.length, 3);
 
+  resolvers.forEach((fn) => fn());
+  await new Promise((r) => setTimeout(r, 25));
   resolvers.forEach((fn) => fn());
   await new Promise((r) => setTimeout(r, 15));
   pipeline.endSession("user-ended");

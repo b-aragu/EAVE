@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { APP_NAME } from "@shared/branding";
+import { formatConversationStateLabel } from "@shared/interviewConversation";
 import type { OverlaySyncPayload } from "@shared/ipc";
 import { shouldAcceptOverlaySync } from "@shared/sessionSync";
 import type { RendererSettings } from "@shared/types";
@@ -296,19 +297,47 @@ export function OverlayApp(): JSX.Element {
     return items;
   }, [state.answering, state.answer, clickThrough, modKey, setClickThroughMode, copyText]);
 
-  const statusMeta: { label: string; tone: StatusTone; pulse: boolean } = state.answering
-    ? { label: "Writing answer…", tone: "accent", pulse: isDocumentVisible }
-    : state.transcribing
-      ? { label: "Transcribing speech…", tone: "accent", pulse: isDocumentVisible }
-      : state.answer
-        ? { label: "Suggested answer ready", tone: "success", pulse: false }
-        : state.listening
-          ? { label: "Listening", tone: "success", pulse: isDocumentVisible }
-          : state.sessionState === "active"
-            ? { label: "Paused", tone: "neutral", pulse: false }
-            : { label: "Ready", tone: "neutral", pulse: false };
+  const statusMeta: { label: string; tone: StatusTone; pulse: boolean } = state.conversationState &&
+    state.conversationState !== "idle"
+    ? {
+        label: formatConversationStateLabel(state.conversationState),
+        tone:
+          state.conversationState === "capture-disconnected" ||
+          state.conversationState === "transcription-error"
+            ? "error"
+            : state.conversationState === "processing-response" ||
+                state.conversationState === "interviewer-speaking" ||
+                state.conversationState === "question-detected"
+              ? "accent"
+              : state.conversationState === "answer-ready" ||
+                  state.conversationState === "user-speaking" ||
+                  state.conversationState === "listening"
+                ? "success"
+                : "neutral",
+        pulse:
+          isDocumentVisible &&
+          (state.conversationState === "processing-response" ||
+            state.conversationState === "interviewer-speaking" ||
+            state.conversationState === "user-speaking" ||
+            state.conversationState === "listening"),
+      }
+    : state.answering
+      ? { label: "Writing answer…", tone: "accent", pulse: isDocumentVisible }
+      : state.transcribing
+        ? { label: "Transcribing speech…", tone: "accent", pulse: isDocumentVisible }
+        : state.answer
+          ? { label: "Suggested answer ready", tone: "success", pulse: false }
+          : state.listening
+            ? { label: "Listening", tone: "success", pulse: isDocumentVisible }
+            : state.sessionState === "active"
+              ? { label: "Paused", tone: "neutral", pulse: false }
+              : { label: "Ready", tone: "neutral", pulse: false };
 
   const previousAnswers = state.previousAnswers ?? [];
+  const questionSpeakerLabel = state.questionSpeakerLabel || "Interviewer";
+  const showMicOnlyWarning =
+    state.listening && state.micActive && state.systemActive === false;
+  const recentTranscript = state.recentTranscript ?? [];
 
   return (
     <div className="h-screen w-screen p-2.5 select-none">
@@ -511,7 +540,34 @@ export function OverlayApp(): JSX.Element {
           </div>
         )}
 
-        {/* Inline error notice */}
+        {/* Inline audio / transcription status notices */}
+        {showMicOnlyWarning && (
+          <div className="shrink-0 px-3 pt-2" data-testid="overlay-mic-only-notice">
+            <Notice
+              tone="warning"
+              compact
+              message="Call audio off — microphone only. Interviewer speech cannot be reliably separated."
+            />
+          </div>
+        )}
+        {(state.failedSegments ?? 0) > 0 && (
+          <div className="shrink-0 px-3 pt-2" data-testid="overlay-failed-segments-notice">
+            <Notice
+              tone="error"
+              compact
+              message={`${state.failedSegments} speech segment${state.failedSegments === 1 ? "" : "s"} failed to transcribe. Retry from main window.`}
+            />
+          </div>
+        )}
+        {(state.retryingSegments ?? 0) > 0 && (
+          <div className="shrink-0 px-3 pt-2">
+            <Notice
+              tone="info"
+              compact
+              message={`Retrying ${state.retryingSegments} speech segment${state.retryingSegments === 1 ? "" : "s"}…`}
+            />
+          </div>
+        )}
         {state.error && (
           <div className="shrink-0 px-3 pt-2.5">
             <Notice tone="error" compact message={state.error} />
@@ -526,8 +582,38 @@ export function OverlayApp(): JSX.Element {
             className="scroll-panel h-full overflow-y-auto overflow-x-hidden px-4 pt-3.5 pb-8 select-text"
           >
             {state.lastQuestion && (state.answer || state.answering) && (
-              <div className="mb-3.5 rounded-[10px] bg-accent-tint px-3 py-2">
-                <div className="mb-0.5 text-[10.5px] font-medium text-accent-text">Question</div>
+              <div
+                data-testid="overlay-active-question-card"
+                className={`mb-3.5 rounded-[10px] border border-l-[3px] px-3 py-2 transition-all ${
+                  state.userSpeaking
+                    ? "border-line-subtle border-l-state-success/70 bg-bg-subtle/90 opacity-85"
+                    : "border-accent-border border-l-accent bg-accent-tint"
+                }`}
+              >
+                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] font-medium">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 ${
+                      state.userSpeaking
+                        ? "bg-state-success-soft text-state-success"
+                        : "bg-accent-soft text-accent-text"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        state.userSpeaking ? "bg-state-success" : "bg-accent"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {state.userSpeaking
+                        ? `Answering · ${questionSpeakerLabel}`
+                        : `Question · ${questionSpeakerLabel}`}
+                    </span>
+                  </span>
+                  {state.interviewerSpeaking && (
+                    <span className="text-accent-text">Speaking…</span>
+                  )}
+                </div>
                 <div className="text-[12.5px] leading-snug text-ink-primary">
                   {state.lastQuestion}
                 </div>
@@ -548,6 +634,37 @@ export function OverlayApp(): JSX.Element {
                 surface="overlay"
                 style={{ fontSize }}
               />
+            ) : recentTranscript.length > 0 ? (
+              <div className="space-y-2 pt-1" data-testid="overlay-recent-transcript">
+                <div className="text-[10.5px] font-medium uppercase tracking-wide text-ink-muted">
+                  Recent transcript
+                </div>
+                {recentTranscript.slice(-4).map((t) => (
+                  <div
+                    key={t.id}
+                    className={`rounded-lg px-2.5 py-1.5 text-[12px] leading-snug ${
+                      t.role === "unknown"
+                        ? "border border-dashed border-state-warning-border bg-state-warning-soft text-ink-primary"
+                        : t.role === "you"
+                          ? "ml-4 border border-state-success/30 border-r-2 border-r-state-success bg-state-success-soft/45 text-ink-primary"
+                          : "mr-4 border border-accent-border/40 border-l-2 border-l-accent bg-accent-tint/30 text-ink-primary"
+                    }`}
+                  >
+                    <div
+                      className={`mb-0.5 text-[10px] font-semibold ${
+                        t.role === "interviewer" || t.role === "other"
+                          ? "text-accent-text"
+                          : t.role === "unknown"
+                            ? "text-state-warning"
+                            : "text-state-success"
+                      }`}
+                    >
+                      {t.label}
+                    </div>
+                    <div>{t.text}</div>
+                  </div>
+                ))}
+              </div>
             ) : (
               <div className="flex h-full flex-col items-center justify-center px-4 text-center">
                 <EaveBrandTile size="md" />

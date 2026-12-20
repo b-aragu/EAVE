@@ -1,15 +1,59 @@
 import { randomUUID } from "node:crypto";
-import { formatSttError, redactSecrets } from "../../shared/feedback";
+import { classifySttError, formatSttError, redactSecrets } from "../../shared/feedback";
 import {
   isCloudSttProvider,
   STT_DEFAULT_MODELS,
   STT_MODEL_SUGGESTIONS,
   type ApiKeyProvider,
   type CloudSttProviderId,
+  type SttErrorCategory,
   type SttProviderId,
   type SttTranscribeRequest,
   type SttTranscribeResult,
 } from "../../shared/types";
+
+export const NVIDIA_STT_NVCF_FUNCTIONS: Record<string, string> = {
+  "nvidia/parakeet-tdt-0.6b-v2": "d3fe9151-442b-4204-a70d-5fcc597fd610",
+  "nvidia/parakeet-ctc-1.1b-asr": "1598d209-5e27-4d3c-8079-4751568b1081",
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function resolveNvidiaSttUrl(model: string): string {
+  const clean = model.trim();
+  const functionId =
+    NVIDIA_STT_NVCF_FUNCTIONS[clean] ??
+    (UUID_RE.test(clean) ? clean : NVIDIA_STT_NVCF_FUNCTIONS["nvidia/parakeet-tdt-0.6b-v2"]);
+  return `https://${functionId}.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions`;
+}
+
+const NVIDIA_BCP47_MAP: Record<string, string> = {
+  en: "en-US",
+  es: "es-ES",
+  fr: "fr-FR",
+  de: "de-DE",
+  it: "it-IT",
+  pt: "pt-BR",
+  nl: "nl-NL",
+  ru: "ru-RU",
+  ja: "ja-JP",
+  ko: "ko-KR",
+  zh: "zh-CN",
+  hi: "hi-IN",
+  ar: "ar-SA",
+};
+
+export function normalizeNvidiaLanguage(lang: string): string {
+  const clean = lang.trim();
+  if (!clean || clean.toLowerCase() === "auto") return "en-US";
+  if (/^[a-z]{2}-[A-Z]{2}$/.test(clean)) return clean;
+  if (/^[a-z]{2}[-_][a-z]{2}$/i.test(clean)) {
+    const [a, b] = clean.split(/[-_]/);
+    return `${a.toLowerCase()}-${b.toUpperCase()}`;
+  }
+  const iso = clean.split(/[-_]/)[0]?.toLowerCase() ?? "";
+  return NVIDIA_BCP47_MAP[iso] ?? "en-US";
+}
 
 export const CLOUD_STT_ENDPOINTS: Record<
   CloudSttProviderId,
@@ -19,6 +63,11 @@ export const CLOUD_STT_ENDPOINTS: Record<
     url: "https://api.groq.com/openai/v1/audio/transcriptions",
     keyName: "groq",
     defaultModel: STT_DEFAULT_MODELS.groq,
+  },
+  nvidia: {
+    url: resolveNvidiaSttUrl(STT_DEFAULT_MODELS.nvidia),
+    keyName: "nvidia",
+    defaultModel: STT_DEFAULT_MODELS.nvidia,
   },
   deepgram: {
     url: "https://api.deepgram.com/v1/listen",
@@ -58,12 +107,18 @@ export function resolveCloudSttModel(
   fallbackModel: string,
 ): string {
   const clean = requestedModel.trim();
-  if (!clean || clean.includes("/")) {
+  if (!clean) {
     return fallbackModel;
   }
   const ownPresets = STT_MODEL_SUGGESTIONS[provider] ?? [];
   if (ownPresets.includes(clean)) {
     return clean;
+  }
+  if (provider === "nvidia" && (UUID_RE.test(clean) || /^nvidia\/[a-z0-9._-]+$/i.test(clean))) {
+    return clean;
+  }
+  if (clean.includes("/")) {
+    return fallbackModel;
   }
   for (const [otherProvider, models] of Object.entries(STT_MODEL_SUGGESTIONS)) {
     if (otherProvider !== provider && models.includes(clean)) {
@@ -300,11 +355,30 @@ function buildCloudFetchInit(
     };
   }
 
+  if (provider === "nvidia") {
+    const form = new FormData();
+    form.append("file", new Blob([req.wav], { type: "audio/wav" }), "audio.wav");
+    form.append("language", normalizeNvidiaLanguage(lang));
+    form.append("response_format", "json");
+    return {
+      url: resolveNvidiaSttUrl(model),
+      init: {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}` },
+        body: form,
+        signal,
+      },
+    };
+  }
+
   const form = new FormData();
   form.append("file", new Blob([req.wav], { type: "audio/wav" }), "audio.wav");
   form.append("model", model);
   form.append("response_format", "json");
-  if (lang && lang !== "auto") form.append("language", lang);
+  if (lang && lang !== "auto") {
+    const iso = lang.split(/[-_]/)[0]?.toLowerCase();
+    if (iso && iso.length >= 2 && iso.length <= 3) form.append("language", iso);
+  }
 
   return {
     url: provider === "fireworks" ? resolveFireworksSttUrl(model) : cfg.url,
@@ -317,9 +391,48 @@ function buildCloudFetchInit(
   };
 }
 
+const MIN_VALID_WAV_BYTES = 44 + 320; // WAV header + >=10ms @ 16kHz s16le
+
+function parseRetryAfterMs(headers: Headers | undefined): number | undefined {
+  if (!headers) return undefined;
+  const raw = headers.get("retry-after")?.trim();
+  if (!raw) return undefined;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(30_000, Math.round(sec * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(30_000, delta);
+  }
+  return undefined;
+}
+
+function isRetryableSttCategory(category: SttErrorCategory): boolean {
+  return category === "rate-limit" || category === "server" || category === "timeout" || category === "network";
+}
+
+function isValidWavPayload(wav: ArrayBuffer): boolean {
+  if (!wav || wav.byteLength < MIN_VALID_WAV_BYTES) return false;
+  const bytes = new Uint8Array(wav, 0, 12);
+  // Check RIFF....WAVE signature cleanly
+  return (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  );
+}
+
 /**
  * Pure main-process cloud STT executor supporting Groq, Deepgram, Fireworks AI,
- * Google Gemini, and OpenAI with uniform abort, timeout, and secret redaction.
+ * Google Gemini, and OpenAI with uniform abort, timeout, Retry-After parsing,
+ * structured error classification, and secret redaction.
  */
 export async function executeCloudSttRequest(
   req: SttTranscribeRequest,
@@ -330,13 +443,26 @@ export async function executeCloudSttRequest(
   if (!isCloudSttProvider(req.provider)) {
     return {
       text: "",
+      errorCategory: "unsupported-provider",
+      retryable: false,
       error:
-        "Selected speech recognition provider isn't supported. Choose Local Whisper, Groq, Deepgram, Fireworks AI, Google Gemini, or OpenAI in Settings.",
+        "Selected speech recognition provider isn't supported. Choose Local Whisper, Groq, NVIDIA Build, Deepgram, Fireworks AI, Google Gemini, or OpenAI in Settings.",
     };
   }
 
   if (callerSignal?.aborted) {
     return { text: "", cancelled: true, error: "Cancelled" };
+  }
+
+  if (!isValidWavPayload(req.wav)) {
+    return {
+      text: "",
+      errorCategory: "invalid-audio",
+      retryable: false,
+      error: formatSttError(req.provider, "Invalid or empty WAV segment", {
+        category: "invalid-audio",
+      }).message,
+    };
   }
 
   const cfg = CLOUD_STT_ENDPOINTS[req.provider];
@@ -345,6 +471,8 @@ export async function executeCloudSttRequest(
   if (!key) {
     return {
       text: "",
+      errorCategory: "missing-key",
+      retryable: false,
       error: formatSttError(req.provider, null, { missingKey: true }).message,
     };
   }
@@ -355,6 +483,7 @@ export async function executeCloudSttRequest(
   const model = resolveCloudSttModel(req.provider, req.model, cfg.defaultModel);
   const controller = new AbortController();
   let timedOut = false;
+  const startedAt = Date.now();
   const onCallerAbort = (): void => controller.abort();
   callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   const timeoutMs = deps.timeoutMs ?? DEFAULT_STT_TIMEOUT_MS;
@@ -366,33 +495,72 @@ export async function executeCloudSttRequest(
   try {
     const { url, init } = buildCloudFetchInit(req.provider, model, req, key, controller.signal);
     const res = await fetchFn(url, init);
+    const latencyMs = Date.now() - startedAt;
     if (callerSignal?.aborted) {
-      return { text: "", cancelled: true, error: "Cancelled" };
+      return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
     }
     if (!res.ok) {
       const secrets = collectSecrets();
       const body = redactSecrets((await res.text()).slice(0, 240), secrets);
-      console.warn(`[stt:${req.provider}] HTTP ${res.status}:`, body);
+      const retryAfterMs = parseRetryAfterMs(res.headers);
+      const category = classifySttError(req.provider, body, { status: res.status });
+      console.warn(`[stt:${req.provider}] HTTP ${res.status} (${category}):`, body);
       return {
         text: "",
-        error: formatSttError(req.provider, body, { status: res.status, secrets }).message,
+        errorCategory: category,
+        httpStatus: res.status,
+        retryable: isRetryableSttCategory(category),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        latencyMs,
+        providerModel: model,
+        error: formatSttError(req.provider, body, {
+          status: res.status,
+          secrets,
+          category,
+          retryAfterMs,
+        }).message,
       };
     }
-    const data: unknown = await res.json();
+    const contentType = res.headers?.get?.("content-type")?.toLowerCase() ?? "";
+    const rawBody = await res.text();
     if (callerSignal?.aborted) {
-      return { text: "", cancelled: true, error: "Cancelled" };
+      return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
     }
-    return { text: extractCloudTranscript(req.provider, data) };
+    let text = "";
+    try {
+      const data: unknown = JSON.parse(rawBody);
+      text = extractCloudTranscript(req.provider, data);
+    } catch {
+      if (contentType.includes("text/plain") || req.provider === "nvidia") {
+        text = rawBody.trim();
+      }
+    }
+    if (callerSignal?.aborted) {
+      return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
+    }
+    return {
+      text,
+      latencyMs,
+      providerModel: model,
+    };
   } catch (err) {
+    const latencyMs = Date.now() - startedAt;
     if (callerSignal?.aborted && !timedOut) {
-      return { text: "", cancelled: true, error: "Cancelled" };
+      return { text: "", cancelled: true, error: "Cancelled", latencyMs, providerModel: model };
     }
     const secrets = collectSecrets();
     const detail = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
-    console.warn(`[stt:${req.provider}] transcription failed:`, detail);
+    const category: SttErrorCategory = timedOut
+      ? "timeout"
+      : classifySttError(req.provider, err);
+    console.warn(`[stt:${req.provider}] transcription failed (${category}):`, detail);
     return {
       text: "",
-      error: formatSttError(req.provider, err, { secrets }).message,
+      errorCategory: category,
+      retryable: isRetryableSttCategory(category),
+      latencyMs,
+      providerModel: model,
+      error: formatSttError(req.provider, err, { secrets, category }).message,
     };
   } finally {
     clearTimeout(timer);

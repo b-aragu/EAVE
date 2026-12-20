@@ -22,7 +22,9 @@ import {
   STT_PROVIDER_CATALOG,
   type LiveInterviewContextSnapshot,
   type RendererSettings,
+  type SystemAudioCapabilities,
 } from "@shared/types";
+import { getSystemAudioCapabilities } from "../lib/audio";
 import type { LocalWhisperStatus } from "@shared/whisperModels";
 import { formatShortDate } from "../career/careerUiHelpers";
 import { CvImportModal, type CvImportCompletionResult } from "../career/CvImportModal";
@@ -164,7 +166,12 @@ export function LiveInterviewSetupPanel({
   const [savingCareer, setSavingCareer] = useState(false);
   const [sessionExternalConsent, setSessionExternalConsent] = useState(false);
   const [whisperStatus, setWhisperStatus] = useState<LocalWhisperStatus | null>(null);
+  const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
   const [panelTab, setPanelTab] = useState<"setup" | "history">("setup");
+
+  useEffect(() => {
+    void getSystemAudioCapabilities().then(setSysCaps).catch(() => undefined);
+  }, []);
   const [historyQuery, setHistoryQuery] = useState("");
   const [reviewingRecordId, setReviewingRecordId] = useState<string | null>(null);
   const [pendingDeleteLive, setPendingDeleteLive] = useState<LiveInterviewSessionRecord | null>(null);
@@ -1356,12 +1363,14 @@ export function LiveInterviewSetupPanel({
                       <div className="font-body-strong text-ink-primary">Call / system audio</div>
                       <div className="break-words font-caption2 leading-snug text-ink-muted">
                         {!systemEnabled
-                          ? "Turned off (mic & typed questions only until enabled)"
+                          ? "Turned off (mic & typed questions only — interviewer voice cannot be reliably separated)"
                           : systemCheck.status === "ready"
-                            ? "Working"
+                            ? `Working (${sysCaps?.sourceLabel || "Call audio"})`
                             : systemCheck.status === "needs-attention"
                               ? systemCheck.message || "Needs attention"
-                              : "Enabled (captures interviewer voice from calls)"}
+                              : sysCaps?.available && !sysCaps.requiresScreenSharePrompt
+                                ? `${sysCaps.sourceLabel} ready — no screen sharing required`
+                                : "Enabled (captures interviewer voice from calls)"}
                       </div>
                     </div>
                     <Button variant="secondary" size="xs" onClick={() => onOpenSettings("audio")}>

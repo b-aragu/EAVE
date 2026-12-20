@@ -1,9 +1,15 @@
-import type { Speaker } from "@shared/types";
+import type {
+  SourceChannel,
+  Speaker,
+  SystemAudioBackendKind,
+  SystemAudioCapabilities,
+} from "@shared/types";
 import {
   classifyAudioError,
   formatAudioFeedback,
   type FormattedFeedback,
 } from "../../../shared/feedback";
+import type { AudioSegmentMetadata } from "../../../shared/speakerAttribution";
 import { concatFloat32, resampleTo16k, rms } from "./audioUtils";
 
 export interface AudioChannelStatus {
@@ -11,6 +17,14 @@ export interface AudioChannelStatus {
   systemActive: boolean;
   micError?: string;
   systemError?: string;
+  systemBackend?: SystemAudioBackendKind;
+  micDeviceLabel?: string;
+  systemSourceLabel?: string;
+  requiresScreenSharePrompt?: boolean;
+}
+
+export interface EmittedUtteranceMeta extends AudioSegmentMetadata {
+  recentSystemPeakRms: number;
 }
 
 export interface AudioEngineOptions {
@@ -19,8 +33,12 @@ export interface AudioEngineOptions {
   micDeviceId?: string;
   vadThreshold: number;
   silenceMs: number;
-  /** Fired with a finalized utterance, already resampled to 16 kHz mono. */
-  onUtterance: (speaker: Speaker, samples16k: Float32Array) => void;
+  /** Fired with a finalized utterance, already resampled to 16 kHz mono, plus capture metadata. */
+  onUtterance: (
+    speaker: Speaker,
+    samples16k: Float32Array,
+    meta?: EmittedUtteranceMeta,
+  ) => void;
   onLevel?: (speaker: Speaker, level: number) => void;
   onError?: (message: string) => void;
   onFeedback?: (fb: FormattedFeedback) => void;
@@ -29,22 +47,71 @@ export interface AudioEngineOptions {
 }
 
 const MIN_UTTERANCE_SEC = 0.35;
+const MIN_VOICED_MS = 220;
 const MAX_UTTERANCE_SEC = 15;
 const MAX_BUFFER_SAMPLES = 48_000 * (MAX_UTTERANCE_SEC + 1);
+const MAX_SYS_RMS_HISTORY_MS = 8000;
+
+interface ChannelStats {
+  startedAt: number;
+  voicedFrames: number;
+  totalFrames: number;
+  voicedMs: number;
+  peakRms: number;
+  rmsSum: number;
+}
 
 interface Channel {
   speaker: Speaker;
-  stream: MediaStream;
-  source: MediaStreamAudioSourceNode;
+  sourceChannel: SourceChannel;
+  sourceId: string;
+  deviceLabel: string;
+  sampleRate: number;
+  stream?: MediaStream;
+  source?: MediaStreamAudioSourceNode;
   worklet?: AudioWorkletNode;
   processor?: ScriptProcessorNode;
-  sink: GainNode;
+  sink?: GainNode;
+  nativeCaptureId?: string;
+  nativeUnsubChunk?: () => void;
+  nativeUnsubEnded?: () => void;
   collecting: boolean;
   buffer: Float32Array[];
   bufferLen: number;
   lastVoiceTs: number;
   reportedEnded?: boolean;
   trackRef?: MediaStreamTrack | null;
+  stats: ChannelStats;
+}
+
+function emptyStats(): ChannelStats {
+  return {
+    startedAt: 0,
+    voicedFrames: 0,
+    totalFrames: 0,
+    voicedMs: 0,
+    peakRms: 0,
+    rmsSum: 0,
+  };
+}
+
+/** Checks native main-process loopback audio availability (PipeWire/PulseAudio on Linux). */
+export async function getSystemAudioCapabilities(): Promise<SystemAudioCapabilities> {
+  try {
+    const fn = window.eave?.systemAudio?.getCapabilities;
+    if (typeof fn === "function") {
+      return await fn();
+    }
+  } catch {
+    // Fall back below when IPC unavailable (e.g. unit tests)
+  }
+  return {
+    available: false,
+    backend: "display-media",
+    sourceLabel: "System call audio",
+    detail: "Uses browser display loopback when available.",
+    requiresScreenSharePrompt: true,
+  };
 }
 
 /** Shared helper for opening the selected (or default) microphone stream. */
@@ -52,6 +119,7 @@ export async function openMicrophoneStream(micDeviceId?: string): Promise<MediaS
   const baseAudio: MediaTrackConstraints = {
     echoCancellation: true,
     noiseSuppression: true,
+    autoGainControl: true,
     channelCount: 1,
   };
   if (micDeviceId) {
@@ -70,7 +138,11 @@ export async function openMicrophoneStream(micDeviceId?: string): Promise<MediaS
   return navigator.mediaDevices.getUserMedia({ audio: baseAudio });
 }
 
-/** Shared helper for opening system/call audio loopback stream. */
+/**
+ * Fallback display-media loopback capture for platforms without native audio loopback
+ * (e.g. Windows desktopCapturer loopback). Explicitly avoids being called on Linux
+ * when PipeWire/PulseAudio loopback is available so no screen-sharing dialog appears.
+ */
 export async function openSystemAudioStream(): Promise<MediaStream> {
   const display = await navigator.mediaDevices.getDisplayMedia({
     video: true,
@@ -80,7 +152,7 @@ export async function openSystemAudioStream(): Promise<MediaStream> {
   const audioTracks = display.getAudioTracks();
   if (audioTracks.length === 0) {
     throw new Error(
-      "No call audio track was shared. On Linux, check PipeWire/PulseAudio monitor permissions; on macOS, install BlackHole for system audio loopback.",
+      "No call audio track was shared. On Linux, PipeWire/PulseAudio monitor capture avoids screen sharing; on macOS, install BlackHole for system audio loopback.",
     );
   }
   return new MediaStream(audioTracks);
@@ -95,7 +167,8 @@ export async function listMicrophoneDevices(): Promise<MediaDeviceInfo[]> {
 
 /**
  * Lightweight single-source diagnostic probe reusing the exact same capture helpers
- * and RMS metering as AudioEngine. Lets users verify Mic and Call Audio independently.
+ * and RMS metering as AudioEngine. Lets users verify Mic and Call Audio independently
+ * without triggering screen sharing on Linux PipeWire.
  */
 export class AudioProbe {
   private ctx: AudioContext | null = null;
@@ -104,6 +177,8 @@ export class AudioProbe {
   private processor: ScriptProcessorNode | null = null;
   private sink: GainNode | null = null;
   private trackRef: MediaStreamTrack | null = null;
+  private nativeActive = false;
+  private nativeUnsubs: Array<() => void> = [];
   private startSeq = 0;
 
   async start(
@@ -113,11 +188,46 @@ export class AudioProbe {
       onLevel: (level: number, detected: boolean) => void;
       onEnded?: () => void;
     },
-  ): Promise<{ label: string }> {
+  ): Promise<{ label: string; backend?: SystemAudioBackendKind }> {
     this.stop();
     const seq = ++this.startSeq;
 
     try {
+      if (kind === "system") {
+        const caps = await getSystemAudioCapabilities();
+        if (seq !== this.startSeq) return { label: "" };
+        if (caps.available && window.eave?.systemAudio) {
+          const captureId = `probe-sys-${Date.now()}`;
+          let detected = false;
+          const offChunk = window.eave.systemAudio.onChunk((ev) => {
+            if (seq !== this.startSeq || ev.captureId !== captureId) return;
+            const level = ev.peakRms || rms(ev.samples);
+            if (level > 0.008) detected = true;
+            opts.onLevel(level, detected);
+          });
+          const offEnded = window.eave.systemAudio.onEnded((ev) => {
+            if (seq !== this.startSeq || ev.captureId !== captureId) return;
+            this.stop();
+            opts.onEnded?.();
+          });
+          this.nativeUnsubs = [offChunk, offEnded];
+          this.nativeActive = true;
+          const started = await window.eave.systemAudio.start(captureId);
+          if (seq !== this.startSeq) {
+            this.stop();
+            return { label: "" };
+          }
+          if (!started.ok) {
+            this.stop();
+            throw new Error(started.error || "Could not start PipeWire/PulseAudio loopback.");
+          }
+          return {
+            label: started.sourceLabel || caps.sourceLabel,
+            backend: started.backend,
+          };
+        }
+      }
+
       const stream =
         kind === "microphone"
           ? await openMicrophoneStream(opts.micDeviceId)
@@ -165,6 +275,7 @@ export class AudioProbe {
 
       return {
         label: track?.label || (kind === "microphone" ? "Default microphone" : "System call audio"),
+        backend: kind === "system" ? "display-media" : undefined,
       };
     } catch (err) {
       this.stop();
@@ -174,13 +285,23 @@ export class AudioProbe {
 
   stop(): void {
     this.startSeq += 1;
+    if (this.nativeActive) {
+      this.nativeActive = false;
+      for (const off of this.nativeUnsubs) {
+        try {
+          off();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.nativeUnsubs = [];
+      void window.eave?.systemAudio?.stop?.().catch(() => undefined);
+    }
     try {
       if (this.processor) this.processor.onaudioprocess = null;
       this.source?.disconnect();
       this.processor?.disconnect();
       this.sink?.disconnect();
-      // Explicitly clear onended on the tracked track before stopping to avoid
-      // any stray callbacks firing during teardown.
       if (this.trackRef) {
         this.trackRef.onended = null;
         this.trackRef = null;
@@ -202,9 +323,9 @@ export class AudioProbe {
 }
 
 /**
- * Captures the microphone ("you") and system/loopback audio ("them"), runs a
- * simple energy-based VAD on each, and emits one 16 kHz mono utterance whenever a
- * speaker pauses. Provider-agnostic: the emitted samples feed any STT engine.
+ * Captures the microphone ("you") and system/loopback audio ("them") cleanly on
+ * completely separate pipelines, runs a voiced-energy-gated VAD on each, and emits
+ * one 16 kHz mono utterance with capture/energy metadata whenever a speaker pauses.
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -213,6 +334,8 @@ export class AudioEngine {
   private startSeq = 0;
   private workletReady = false;
   private onDeviceChange: (() => void) | null = null;
+  private systemRmsHistory: Array<{ ts: number; rms: number }> = [];
+  private segmentSeq = 0;
   private channelStatus: AudioChannelStatus = { micActive: false, systemActive: false };
 
   constructor(private opts: AudioEngineOptions) {}
@@ -232,20 +355,40 @@ export class AudioEngine {
     return { vadThreshold: this.opts.vadThreshold, silenceMs: this.opts.silenceMs };
   }
 
-  private notifyDisconnect(speaker: Speaker, ch?: Channel): void {
+  private recordSystemEnergy(rmsVal: number, now: number): void {
+    this.systemRmsHistory.push({ ts: now, rms: rmsVal });
+    const cutoff = now - MAX_SYS_RMS_HISTORY_MS;
+    while (this.systemRmsHistory.length > 0 && this.systemRmsHistory[0].ts < cutoff) {
+      this.systemRmsHistory.shift();
+    }
+  }
+
+  private getRecentSystemPeakRms(startTs: number, endTs: number): number {
+    let peak = 0;
+    const from = startTs - 1200;
+    for (let i = this.systemRmsHistory.length - 1; i >= 0; i--) {
+      const sample = this.systemRmsHistory[i];
+      if (sample.ts < from) break;
+      if (sample.ts <= endTs && sample.rms > peak) peak = sample.rms;
+    }
+    return peak;
+  }
+
+  private notifyDisconnect(speaker: Speaker, ch?: Channel, customError?: string): void {
     if (this.stopping) return;
     if (ch?.reportedEnded) return;
     if (ch) ch.reportedEnded = true;
     const fb = formatAudioFeedback(speaker === "you" ? "mic-disconnected" : "system-disconnected");
+    const msg = customError ? `${fb.message} (${customError})` : fb.message;
     this.channelStatus = {
       ...this.channelStatus,
       ...(speaker === "you"
-        ? { micActive: false, micError: fb.message }
-        : { systemActive: false, systemError: fb.message }),
+        ? { micActive: false, micError: msg }
+        : { systemActive: false, systemError: msg }),
     };
     this.opts.onChannelStatus?.({ ...this.channelStatus });
-    this.opts.onFeedback?.(fb);
-    this.opts.onError?.(fb.message);
+    this.opts.onFeedback?.({ ...fb, message: msg });
+    this.opts.onError?.(msg);
     if (this.channels.length > 0 && this.channels.every((c) => c.reportedEnded)) {
       const onAll = this.opts.onAllSourcesDisconnected;
       this.stop();
@@ -257,7 +400,12 @@ export class AudioEngine {
     this.stop();
     const seq = ++this.startSeq;
     this.stopping = false;
-    this.channelStatus = { micActive: false, systemActive: false };
+    this.systemRmsHistory = [];
+    this.channelStatus = {
+      micActive: false,
+      systemActive: false,
+      systemBackend: this.opts.systemEnabled ? undefined : "disabled",
+    };
 
     const releaseStream = (stream: MediaStream): void => {
       stream.getTracks().forEach((t) => {
@@ -267,37 +415,43 @@ export class AudioEngine {
     };
 
     try {
-      const ctx = new AudioContext();
-      this.ctx = ctx;
-      ctx.onstatechange = () => {
-        if (!this.stopping && this.ctx === ctx && ctx.state === "suspended" && this.channels.length > 0) {
-          void ctx.resume().catch(() => undefined);
+      let rate = 16000;
+      if (this.opts.micEnabled || this.opts.systemEnabled) {
+        const ctx = new AudioContext();
+        this.ctx = ctx;
+        ctx.onstatechange = () => {
+          if (
+            !this.stopping &&
+            this.ctx === ctx &&
+            ctx.state === "suspended" &&
+            this.channels.length > 0
+          ) {
+            void ctx.resume().catch(() => undefined);
+          }
+        };
+
+        if (ctx.state === "suspended") {
+          await ctx.resume();
         }
-      };
+        if (this.stopping || seq !== this.startSeq) return;
 
-      if (ctx.state === "suspended") {
-        await ctx.resume();
-      }
-      if (this.stopping || seq !== this.startSeq) return;
-
-      this.workletReady = false;
-      if (
-        typeof AudioWorkletNode !== "undefined" &&
-        ctx.audioWorklet &&
-        typeof window !== "undefined"
-      ) {
-        try {
-          const workletUrl = new URL("./vadCaptureWorklet.js", window.location.href).href;
-          await ctx.audioWorklet.addModule(workletUrl);
-          if (this.stopping || seq !== this.startSeq) return;
-          this.workletReady = true;
-        } catch {
-          // Gracefully fall back to ScriptProcessorNode if worklet fails under CSP or test mocks.
-          this.workletReady = false;
+        this.workletReady = false;
+        if (
+          typeof AudioWorkletNode !== "undefined" &&
+          ctx.audioWorklet &&
+          typeof window !== "undefined"
+        ) {
+          try {
+            const workletUrl = new URL("./vadCaptureWorklet.js", window.location.href).href;
+            await ctx.audioWorklet.addModule(workletUrl);
+            if (this.stopping || seq !== this.startSeq) return;
+            this.workletReady = true;
+          } catch {
+            this.workletReady = false;
+          }
         }
+        rate = ctx.sampleRate;
       }
-
-      const rate = ctx.sampleRate;
 
       if (this.opts.micEnabled) {
         try {
@@ -306,13 +460,24 @@ export class AudioEngine {
             releaseStream(mic);
             return;
           }
-          const ch = this.addChannel("you", mic, rate);
-          const tracks = mic.getAudioTracks();
-          if (ch && tracks.length > 0) {
-            ch.trackRef = tracks[0];
-            tracks[0].onended = () => this.notifyDisconnect("you", ch);
+          const track = mic.getAudioTracks()[0];
+          const label = track?.label || "Default microphone";
+          const ch = this.addWebAudioChannel(
+            "you",
+            "mic",
+            this.opts.micDeviceId || track?.id || "default-mic",
+            label,
+            mic,
+            rate,
+          );
+          if (ch && track) {
+            ch.trackRef = track;
+            track.onended = () => this.notifyDisconnect("you", ch);
           }
-          if (ch) this.channelStatus.micActive = true;
+          if (ch) {
+            this.channelStatus.micActive = true;
+            this.channelStatus.micDeviceLabel = label;
+          }
         } catch (err) {
           if (this.stopping || seq !== this.startSeq) return;
           const fb = formatAudioFeedback(classifyAudioError("microphone", err));
@@ -326,21 +491,99 @@ export class AudioEngine {
 
       if (this.opts.systemEnabled) {
         try {
-          const audioOnly = await openSystemAudioStream();
-          if (this.stopping || seq !== this.startSeq) {
-            releaseStream(audioOnly);
-            return;
+          const caps = await getSystemAudioCapabilities();
+          if (this.stopping || seq !== this.startSeq) return;
+          this.channelStatus.requiresScreenSharePrompt = caps.requiresScreenSharePrompt;
+
+          if (caps.available && window.eave?.systemAudio) {
+            const captureId = `live-sys-${Date.now()}`;
+            const maxSamples = Math.min(MAX_BUFFER_SAMPLES, 16000 * MAX_UTTERANCE_SEC);
+            const ch: Channel = {
+              speaker: "them",
+              sourceChannel: "system",
+              sourceId: `native:${caps.backend}`,
+              deviceLabel: caps.sourceLabel,
+              sampleRate: 16000,
+              nativeCaptureId: captureId,
+              collecting: false,
+              buffer: [],
+              bufferLen: 0,
+              lastVoiceTs: 0,
+              stats: emptyStats(),
+            };
+
+            const offChunk = window.eave.systemAudio.onChunk((ev) => {
+              if (this.stopping || seq !== this.startSeq || ev.captureId !== captureId) return;
+              this.processAudioChunk("them", ch, ev.samples, ev.sampleRate || 16000, maxSamples, false);
+            });
+            const offEnded = window.eave.systemAudio.onEnded((ev) => {
+              if (this.stopping || seq !== this.startSeq || ev.captureId !== captureId) return;
+              this.notifyDisconnect("them", ch, ev.reason);
+            });
+
+            ch.nativeUnsubChunk = offChunk;
+            ch.nativeUnsubEnded = offEnded;
+
+            const res = await window.eave.systemAudio.start(captureId);
+            if (this.stopping || seq !== this.startSeq) {
+              offChunk();
+              offEnded();
+              void window.eave.systemAudio.stop().catch(() => undefined);
+              return;
+            }
+            if (!res.ok) {
+              offChunk();
+              offEnded();
+              throw new Error(res.error || "Native system audio capture unavailable.");
+            }
+            ch.deviceLabel = res.sourceLabel || caps.sourceLabel;
+            this.channels.push(ch);
+            this.channelStatus.systemActive = true;
+            this.channelStatus.systemBackend = res.backend;
+            this.channelStatus.systemSourceLabel = ch.deviceLabel;
+            this.channelStatus.requiresScreenSharePrompt = false;
+          } else if (caps.backend === "unavailable") {
+            // Host lacks PipeWire/PulseAudio loopback tools — report clearly without sneaking a screen share prompt
+            this.channelStatus.systemBackend = "unavailable";
+            this.channelStatus.systemError = caps.detail;
+            this.opts.onFeedback?.({
+              dedupeKey: "audio:system-unavailable",
+              tone: "warning",
+              title: "System audio capture unavailable",
+              message: caps.detail,
+              blocking: false,
+              action: { label: "Audio settings", kind: "open-audio-settings" },
+            });
+          } else {
+            const audioOnly = await openSystemAudioStream();
+            if (this.stopping || seq !== this.startSeq) {
+              releaseStream(audioOnly);
+              return;
+            }
+            const track = audioOnly.getAudioTracks()[0];
+            const label = track?.label || "System / call audio";
+            const ch = this.addWebAudioChannel(
+              "them",
+              "system",
+              track?.id || "display-loopback",
+              label,
+              audioOnly,
+              rate,
+            );
+            if (ch && track) {
+              ch.trackRef = track;
+              track.onended = () => this.notifyDisconnect("them", ch);
+            }
+            if (ch) {
+              this.channelStatus.systemActive = true;
+              this.channelStatus.systemBackend = "display-media";
+              this.channelStatus.systemSourceLabel = label;
+            }
           }
-          const ch = this.addChannel("them", audioOnly, rate);
-          const tracks = audioOnly.getAudioTracks();
-          if (ch && tracks.length > 0) {
-            ch.trackRef = tracks[0];
-            tracks[0].onended = () => this.notifyDisconnect("them", ch);
-          }
-          if (ch) this.channelStatus.systemActive = true;
         } catch (err) {
           if (this.stopping || seq !== this.startSeq) return;
           const fb = formatAudioFeedback(classifyAudioError("system", err));
+          this.channelStatus.systemBackend = "unavailable";
           this.channelStatus.systemError = fb.message;
           this.opts.onFeedback?.(fb);
           this.opts.onError?.(fb.message);
@@ -362,7 +605,7 @@ export class AudioEngine {
         this.onDeviceChange = (): void => {
           if (this.stopping) return;
           for (const ch of [...this.channels]) {
-            if (this.stopping) break;
+            if (this.stopping || !ch.stream) break;
             const tracks = ch.stream.getAudioTracks();
             if (tracks.length > 0 && tracks.every((t) => t.readyState === "ended")) {
               this.notifyDisconnect(ch.speaker, ch);
@@ -385,18 +628,42 @@ export class AudioEngine {
     maxSamples: number,
     cloneForBuffer: boolean,
   ): void {
-    if (this.stopping) return;
+    if (this.stopping || input.length === 0) return;
     const level = rms(input);
     this.opts.onLevel?.(speaker, level);
     const now = performance.now();
+    const wallNow = Date.now();
+    if (speaker === "them") {
+      this.recordSystemEnergy(level, wallNow);
+    }
 
-    if (level > this.opts.vadThreshold) {
-      ch.collecting = true;
+    const voiced = level > this.opts.vadThreshold;
+    const chunkMs = (input.length / rate) * 1000;
+
+    if (voiced) {
+      if (!ch.collecting) {
+        ch.collecting = true;
+        ch.stats = {
+          startedAt: wallNow,
+          voicedFrames: 0,
+          totalFrames: 0,
+          voicedMs: 0,
+          peakRms: 0,
+          rmsSum: 0,
+        };
+      }
       ch.lastVoiceTs = now;
+      ch.stats.voicedFrames += 1;
+      ch.stats.totalFrames += 1;
+      ch.stats.voicedMs += chunkMs;
+      ch.stats.rmsSum += level;
+      if (level > ch.stats.peakRms) ch.stats.peakRms = level;
       ch.buffer.push(cloneForBuffer ? new Float32Array(input) : input);
       ch.bufferLen += input.length;
       if (ch.bufferLen >= maxSamples) this.flush(speaker, ch, rate);
     } else if (ch.collecting) {
+      ch.stats.totalFrames += 1;
+      ch.stats.rmsSum += level;
       ch.buffer.push(cloneForBuffer ? new Float32Array(input) : input);
       ch.bufferLen += input.length;
       if (ch.bufferLen >= maxSamples || now - ch.lastVoiceTs >= this.opts.silenceMs) {
@@ -405,7 +672,14 @@ export class AudioEngine {
     }
   }
 
-  private addChannel(speaker: Speaker, stream: MediaStream, rate: number): Channel | undefined {
+  private addWebAudioChannel(
+    speaker: Speaker,
+    sourceChannel: SourceChannel,
+    sourceId: string,
+    deviceLabel: string,
+    stream: MediaStream,
+    rate: number,
+  ): Channel | undefined {
     if (!this.ctx) return undefined;
     const source = this.ctx.createMediaStreamSource(stream);
     const sink = this.ctx.createGain();
@@ -413,6 +687,10 @@ export class AudioEngine {
 
     const ch: Channel = {
       speaker,
+      sourceChannel,
+      sourceId,
+      deviceLabel,
+      sampleRate: rate,
       stream,
       source,
       sink,
@@ -420,6 +698,7 @@ export class AudioEngine {
       buffer: [],
       bufferLen: 0,
       lastVoiceTs: 0,
+      stats: emptyStats(),
     };
 
     const maxSamples = Math.min(MAX_BUFFER_SAMPLES, Math.ceil(rate * MAX_UTTERANCE_SEC));
@@ -461,21 +740,48 @@ export class AudioEngine {
   }
 
   private flush(speaker: Speaker, ch: Channel, rate: number): void {
-    const { buffer, bufferLen } = ch;
+    const { buffer, bufferLen, stats } = ch;
     ch.buffer = [];
     ch.bufferLen = 0;
     ch.collecting = false;
+    ch.stats = emptyStats();
     if (this.stopping) return;
     if (bufferLen / rate < MIN_UTTERANCE_SEC) return;
+    // Reject tiny isolated noise spikes/clicks before firing an STT request
+    if (stats.voicedMs < MIN_VOICED_MS || stats.peakRms < Math.max(this.opts.vadThreshold * 1.15, 0.006)) {
+      return;
+    }
     const merged = concatFloat32(buffer);
     const samples16k = resampleTo16k(merged, rate);
-    if (this.stopping) return;
-    this.opts.onUtterance(speaker, samples16k);
+    if (this.stopping || samples16k.length < 1600) return;
+
+    const endedAt = Date.now();
+    const startedAt = stats.startedAt || endedAt - Math.round((samples16k.length / 16000) * 1000);
+    const meta: EmittedUtteranceMeta = {
+      segmentId: `seg-${++this.segmentSeq}-${startedAt}`,
+      sourceId: ch.sourceId,
+      sourceChannel: ch.sourceChannel,
+      deviceLabel: ch.deviceLabel,
+      startedAt,
+      endedAt,
+      durationMs: Math.round((samples16k.length / 16000) * 1000),
+      sampleRate: 16000,
+      channels: 1,
+      peakRms: Number(stats.peakRms.toFixed(4)),
+      avgRms: Number((stats.rmsSum / Math.max(1, stats.totalFrames)).toFixed(4)),
+      voicedRatio: Number((stats.voicedFrames / Math.max(1, stats.totalFrames)).toFixed(3)),
+      recentSystemPeakRms:
+        speaker === "you"
+          ? Number(this.getRecentSystemPeakRms(startedAt, endedAt).toFixed(4))
+          : Number(stats.peakRms.toFixed(4)),
+    };
+    this.opts.onUtterance(speaker, samples16k, meta);
   }
 
   stop(): void {
     this.startSeq += 1;
     this.stopping = true;
+    this.systemRmsHistory = [];
     if (
       this.onDeviceChange &&
       typeof navigator !== "undefined" &&
@@ -485,11 +791,18 @@ export class AudioEngine {
     }
     this.onDeviceChange = null;
 
+    let stoppedNative = false;
     for (const ch of this.channels) {
       try {
         ch.buffer = [];
         ch.bufferLen = 0;
         ch.collecting = false;
+        ch.stats = emptyStats();
+        if (ch.nativeCaptureId) {
+          ch.nativeUnsubChunk?.();
+          ch.nativeUnsubEnded?.();
+          stoppedNative = true;
+        }
         if (ch.worklet) {
           ch.worklet.port.onmessage = null;
           ch.worklet.disconnect();
@@ -498,20 +811,22 @@ export class AudioEngine {
           ch.processor.onaudioprocess = null;
           ch.processor.disconnect();
         }
-        ch.source.disconnect();
-        ch.sink.disconnect();
-        // Explicitly clear onended on the tracked track before stopping.
+        ch.source?.disconnect();
+        ch.sink?.disconnect();
         if (ch.trackRef) {
           ch.trackRef.onended = null;
           ch.trackRef = null;
         }
-        ch.stream.getTracks().forEach((t) => {
+        ch.stream?.getTracks().forEach((t) => {
           t.onended = null;
           t.stop();
         });
       } catch {
         /* ignore */
       }
+    }
+    if (stoppedNative) {
+      void window.eave?.systemAudio?.stop?.().catch(() => undefined);
     }
     this.channels = [];
     this.channelStatus = { micActive: false, systemActive: false };

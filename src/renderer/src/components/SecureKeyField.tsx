@@ -1,9 +1,24 @@
 import { useEffect, useId, useState } from "react";
-import { sanitizeErrorText, validateApiKey } from "@shared/feedback";
+import { getApiKeyPrefixHint, sanitizeErrorText, validateApiKey } from "@shared/feedback";
 import type { ApiKeyProvider, RendererSettings } from "@shared/types";
 import { feedback } from "../lib/feedbackService";
-import { ExternalLink, Eye, EyeOff, ICON_STROKE } from "./icons";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  ICON_STROKE,
+  Loader2,
+  ShieldCheck,
+} from "./icons";
 import { Button, Dialog, FOCUS_RING, FieldMessage, Input } from "./ui";
+
+export interface SecureKeyVerifyResult {
+  ok: boolean;
+  message: string;
+  latencyMs?: number;
+}
 
 export function SecureKeyField({
   provider,
@@ -13,6 +28,10 @@ export function SecureKeyField({
   keyUrlLabel,
   status,
   keyStorageEncrypted,
+  freeTierBadge,
+  verifyLabel = "Verify key",
+  verifyDisabledReason,
+  onVerify,
   onSaved,
 }: {
   provider: ApiKeyProvider;
@@ -22,6 +41,10 @@ export function SecureKeyField({
   keyUrlLabel?: string;
   status: { configured: boolean; hint: string };
   keyStorageEncrypted?: boolean;
+  freeTierBadge?: string;
+  verifyLabel?: string;
+  verifyDisabledReason?: string;
+  onVerify?: (updatedSettings?: RendererSettings) => Promise<SecureKeyVerifyResult>;
   onSaved: (s: RendererSettings) => void;
 }): JSX.Element {
   const errId = useId();
@@ -31,13 +54,52 @@ export function SecureKeyField({
   const [saving, setSaving] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [verification, setVerification] = useState<{
+    status: "idle" | "verifying" | "verified" | "failed";
+    message?: string;
+    latencyMs?: number;
+  }>({ status: "idle" });
 
   useEffect(() => {
     setEditing(!status.configured);
     setDraft("");
     setShowDraft(false);
     setFieldError(null);
+    setVerification({ status: "idle" });
   }, [provider, status.configured]);
+
+  const canAutoVerify = Boolean(onVerify && !verifyDisabledReason);
+  const draftTrimmed = draft.trim();
+  const liveFormatError = draftTrimmed.length >= 4 ? validateApiKey(provider, draftTrimmed) : null;
+  const draftFormatValid = draftTrimmed.length >= 12 && liveFormatError === null;
+
+  const runVerification = async (updatedSettings?: RendererSettings): Promise<void> => {
+    if (!onVerify || verifyDisabledReason) return;
+    setVerification({ status: "verifying" });
+    try {
+      const res = await onVerify(updatedSettings);
+      if (res.ok) {
+        setVerification({
+          status: "verified",
+          message: res.message,
+          latencyMs: res.latencyMs,
+        });
+      } else {
+        setVerification({
+          status: "failed",
+          message: res.message,
+          latencyMs: res.latencyMs,
+        });
+      }
+    } catch (err) {
+      setVerification({
+        status: "failed",
+        message:
+          sanitizeErrorText(err) ||
+          `Could not verify ${label} API key. Check your key and network connection.`,
+      });
+    }
+  };
 
   const save = async (): Promise<void> => {
     const validationError = validateApiKey(provider, draft);
@@ -54,7 +116,11 @@ export function SecureKeyField({
       setShowDraft(false);
       setEditing(false);
       feedback.resolveBannersByPrefix("ai:");
-      feedback.success(`${label} API key saved`, `key:saved:${provider}`);
+      if (canAutoVerify) {
+        await runVerification(next);
+      } else {
+        feedback.success(`${label} API key saved`, `key:saved:${provider}`);
+      }
     } catch (err) {
       setFieldError(
         sanitizeErrorText(err) ||
@@ -73,6 +139,7 @@ export function SecureKeyField({
       setDraft("");
       setShowDraft(false);
       setFieldError(null);
+      setVerification({ status: "idle" });
       setEditing(true);
       setConfirmDisconnectOpen(false);
       feedback.info(`${label} disconnected`, `key:removed:${provider}`);
@@ -87,55 +154,106 @@ export function SecureKeyField({
     }
   };
 
+  const statusPill = (() => {
+    if (verification.status === "verifying") {
+      return (
+        <span
+          data-testid={`api-key-status-${provider}`}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-tint px-2.5 py-0.5 font-caption2 font-medium text-accent-text"
+        >
+          <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+          <span>Checking…</span>
+        </span>
+      );
+    }
+    if (verification.status === "verified") {
+      return (
+        <span
+          data-testid={`api-key-status-${provider}`}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-state-success-soft px-2.5 py-0.5 font-caption2 font-medium text-state-success"
+        >
+          <CheckCircle2 size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>
+            Verified{typeof verification.latencyMs === "number" ? ` · ${verification.latencyMs} ms` : ""}
+          </span>
+        </span>
+      );
+    }
+    if (verification.status === "failed") {
+      return (
+        <span
+          data-testid={`api-key-status-${provider}`}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-state-error-soft px-2.5 py-0.5 font-caption2 font-medium text-state-error"
+        >
+          <AlertCircle size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>Key rejected</span>
+        </span>
+      );
+    }
+    if (status.configured) {
+      return (
+        <span
+          data-testid={`api-key-status-${provider}`}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-bg-elevated px-2.5 py-0.5 font-caption2 font-medium font-mono text-ink-secondary"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-state-success" aria-hidden="true" />
+          <span>Saved {status.hint}</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        data-testid={`api-key-status-${provider}`}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-bg-elevated px-2.5 py-0.5 font-caption2 font-medium text-ink-muted"
+      >
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-muted" aria-hidden="true" />
+        <span>Not set</span>
+      </span>
+    );
+  })();
+
   return (
-    <div className="rounded-xl border border-line bg-bg-surface shadow-surface p-3.5">
-      <div className="mb-2.5 flex items-start justify-between gap-2">
-        <div>
+    <div className="rounded-xl border border-line bg-bg-surface p-4 shadow-surface">
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-body-strong font-medium text-ink-primary">{label} API key</span>
+            {freeTierBadge && (
+              <span className="rounded-full bg-bg-elevated px-2 py-0.5 font-caption2 font-medium text-ink-secondary">
+                {freeTierBadge}
+              </span>
+            )}
             {keyUrl && keyUrlLabel && (
               <button
                 type="button"
                 onClick={() => window.eave.app.openExternal(keyUrl)}
-                className={`inline-flex items-center gap-1.5 rounded px-space-3 py-1 font-caption2 font-medium text-accent-text transition-colors hover:text-accent ${FOCUS_RING}`}
+                className={`inline-flex items-center gap-1 rounded-full border border-accent-border bg-accent-tint/60 px-2.5 py-0.5 font-caption2 font-medium text-accent-text transition-colors hover:bg-accent-tint ${FOCUS_RING}`}
               >
-                <span>{keyUrlLabel}</span>
-                <ExternalLink size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>Get key · {keyUrlLabel}</span>
+                <ExternalLink size={10.5} strokeWidth={ICON_STROKE} aria-hidden="true" />
               </button>
             )}
           </div>
-          <div className="mt-0.5 font-caption2 text-ink-muted">{description}</div>
+          <div className="mt-1 font-caption2 text-ink-muted">{description}</div>
         </div>
-        {status.configured ? (
-          <span className="inline-flex items-center gap-1.5 font-caption2 font-medium font-mono">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-state-success" aria-hidden="true" />
-            {status.hint}
-          </span>
-        ) : (
-          <span className="inline-flex items-center gap-1.5 font-caption2 font-medium">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-muted" aria-hidden="true" />
-            Not set
-          </span>
-        )}
+        {statusPill}
       </div>
 
       {editing ? (
         <div>
-          <div className="flex gap-2">
-            <div className="relative flex-1">
+          <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+            <div className="relative min-w-[200px] flex-1">
               <Input
                 name={`api-key-${provider}`}
                 type={showDraft ? "text" : "password"}
                 autoComplete="off"
                 spellCheck={false}
-                error={Boolean(fieldError)}
+                error={Boolean(fieldError || (liveFormatError && draftTrimmed.length >= 4))}
                 aria-label={`${label} API key`}
-                aria-describedby={fieldError ? errId : undefined}
-                className="pr-10"
+                aria-describedby={fieldError || liveFormatError ? errId : undefined}
+                className="pr-10 font-mono text-[12.5px]"
                 value={draft}
-                placeholder={
-                  provider === "nvidia" ? "nvapi-…" : "Paste API key…"
-                }
+                placeholder={getApiKeyPrefixHint(provider)}
                 onChange={(e) => {
                   const next = e.target.value;
                   setDraft(next);
@@ -161,8 +279,14 @@ export function SecureKeyField({
                 )}
               </button>
             </div>
-            <Button variant="primary" size="lg" loading={saving} onClick={() => void save()}>
-              Save key
+            <Button
+              variant="primary"
+              size="lg"
+              loading={saving || verification.status === "verifying"}
+              disabled={!draftTrimmed}
+              onClick={() => void save()}
+            >
+              {canAutoVerify ? "Save & verify" : "Save key"}
             </Button>
             {status.configured && (
               <Button
@@ -179,22 +303,77 @@ export function SecureKeyField({
               </Button>
             )}
           </div>
-          <FieldMessage id={errId} tone="error" message={fieldError} />
+          {fieldError ? (
+            <FieldMessage id={errId} tone="error" message={fieldError} />
+          ) : liveFormatError ? (
+            <FieldMessage id={errId} tone="warning" message={liveFormatError} />
+          ) : draftFormatValid ? (
+            <p className="mt-1.5 inline-flex items-center gap-1 font-caption2 text-state-success">
+              <ShieldCheck size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              <span>
+                Key format looks valid{canAutoVerify ? " — Eave will test it live on save." : "."}
+              </span>
+            </p>
+          ) : null}
         </div>
       ) : (
-        <div className="flex items-center justify-end gap-1.5">
-          <Button variant="secondary" size="sm" onClick={() => setEditing(true)}>
-            Replace
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={saving}
-            onClick={() => setConfirmDisconnectOpen(true)}
-            className="text-state-error hover:bg-state-error-soft hover:text-state-error"
-          >
-            Disconnect
-          </Button>
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-caption2 text-ink-muted">
+              {verifyDisabledReason
+                ? verifyDisabledReason
+                : verification.status === "verified"
+                  ? "Ready for live transcription & responses."
+                  : keyStorageEncrypted === false
+                    ? "Stored locally on this device."
+                    : "Encrypted with your OS keychain."}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {onVerify && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={verification.status === "verifying"}
+                  disabled={Boolean(verifyDisabledReason) || saving}
+                  onClick={() => void runVerification()}
+                >
+                  {verifyLabel}
+                </Button>
+              )}
+              <Button variant="secondary" size="sm" onClick={() => setEditing(true)}>
+                Replace
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                onClick={() => setConfirmDisconnectOpen(true)}
+                className="text-state-error hover:bg-state-error-soft hover:text-state-error"
+              >
+                Disconnect
+              </Button>
+            </div>
+          </div>
+
+          {verification.status === "verified" && verification.message && (
+            <div
+              data-testid={`api-key-verify-result-${provider}`}
+              className="flex items-start gap-2 rounded-lg border border-state-success/25 bg-state-success-soft px-3 py-2 font-caption2 text-state-success"
+            >
+              <CheckCircle2 size={13} strokeWidth={ICON_STROKE} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <span className="leading-snug">{verification.message}</span>
+            </div>
+          )}
+
+          {verification.status === "failed" && verification.message && (
+            <div
+              data-testid={`api-key-verify-result-${provider}`}
+              className="flex items-start gap-2 rounded-lg border border-state-error-border bg-state-error-soft px-3 py-2 font-caption2 text-state-error"
+            >
+              <AlertCircle size={13} strokeWidth={ICON_STROKE} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <span className="leading-snug">{verification.message}</span>
+            </div>
+          )}
         </div>
       )}
 

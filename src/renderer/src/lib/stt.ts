@@ -1,3 +1,4 @@
+import { CategorizedSttError } from "../../../shared/feedback";
 import {
   isCloudSttProvider,
   STT_PROVIDER_CATALOG,
@@ -67,7 +68,19 @@ export async function transcribeUtterance(
       if (signal?.aborted || res.cancelled) {
         throw new DOMException("Aborted", "AbortError");
       }
-      if (res.error) throw new Error(res.error);
+      if (res.error) {
+        throw new CategorizedSttError(
+          res.error,
+          res.errorCategory ?? "unknown",
+          {
+            httpStatus: res.httpStatus,
+            retryable: res.retryable,
+            retryAfterMs: res.retryAfterMs,
+            latencyMs: res.latencyMs,
+            providerModel: res.providerModel,
+          },
+        );
+      }
       return res.text;
     } finally {
       signal?.removeEventListener("abort", onAbort);

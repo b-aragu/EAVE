@@ -1,4 +1,10 @@
-import type { SessionLifecycleState } from "./types";
+import type {
+  AttributionConfidence,
+  InterviewConversationState,
+  SessionLifecycleState,
+  SpeakerRole,
+  SystemAudioBackendKind,
+} from "./types";
 
 /** Centralized IPC channel names so main/preload/renderer never drift. */
 export const IPC = {
@@ -36,6 +42,13 @@ export const IPC = {
   whisperTranscribe: "whisper:transcribe",
   whisperCancelTranscribe: "whisper:cancel-transcribe",
   whisperProgress: "whisper:progress",
+
+  // native system loopback audio capture (control window only)
+  systemAudioGetCapabilities: "system-audio:get-capabilities",
+  systemAudioStart: "system-audio:start",
+  systemAudioStop: "system-audio:stop",
+  systemAudioChunk: "system-audio:chunk",
+  systemAudioEnded: "system-audio:ended",
 
   // tts (local neural Kokoro, system, & optional cloud speech synthesis)
   ttsGetStatus: "tts:get-status",
@@ -154,6 +167,16 @@ export interface OverlayPreviousAnswer {
   createdAt: number;
 }
 
+export interface OverlayTranscriptPreviewItem {
+  id: string;
+  role: SpeakerRole;
+  label: string;
+  text: string;
+  ts: number;
+  isQuestion?: boolean;
+  confidence?: AttributionConfidence;
+}
+
 export interface OverlaySyncPayload {
   listening: boolean;
   transcribing: boolean;
@@ -168,6 +191,18 @@ export interface OverlaySyncPayload {
   sessionId?: string | null;
   sessionGeneration?: number;
   sessionState?: SessionLifecycleState;
+  conversationState?: InterviewConversationState;
+  questionSpeakerLabel?: string;
+  questionAttributionConfidence?: AttributionConfidence;
+  userSpeaking?: boolean;
+  interviewerSpeaking?: boolean;
+  micActive?: boolean;
+  systemActive?: boolean;
+  systemBackend?: SystemAudioBackendKind;
+  queuedSegments?: number;
+  retryingSegments?: number;
+  failedSegments?: number;
+  recentTranscript?: OverlayTranscriptPreviewItem[];
 }
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];

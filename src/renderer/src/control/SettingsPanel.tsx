@@ -31,9 +31,11 @@ import {
   type RendererSettings,
   type SettingsPatch,
   type SttProviderId,
+  type SystemAudioCapabilities,
   type TestConnectionResult,
   type ThemeMode,
 } from "@shared/types";
+import { getSystemAudioCapabilities } from "../lib/audio";
 import { shouldOverlaySpanAllWorkspaces } from "@shared/privacyStatus";
 import {
   type TtsStatus,
@@ -215,8 +217,10 @@ export function SettingsPanel({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestConnectionResult | null>(null);
-  const [sttTesting, setSttTesting] = useState(false);
-  const [sttTestResult, setSttTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
+  useEffect(() => {
+    void getSystemAudioCapabilities().then(setSysCaps).catch(() => undefined);
+  }, []);
   const [savingSttConsent, setSavingSttConsent] = useState(false);
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const [resetCareerDialogOpen, setResetCareerDialogOpen] = useState(false);
@@ -306,26 +310,29 @@ export function SettingsPanel({
   };
 
   const handleSttProviderChange = async (provider: SttProviderId): Promise<void> => {
-    setSttTestResult(null);
     const suggestions = STT_MODEL_SUGGESTIONS[provider];
     const keepModel = suggestions.includes(settings.stt.model);
     const nextModel = keepModel ? settings.stt.model : STT_DEFAULT_MODELS[provider];
     await savePatch({ stt: { provider, model: nextModel } });
   };
 
-  const runSttTest = async (): Promise<void> => {
-    if (!isCloudSttProvider(settings.stt.provider)) return;
-    const activeProvider = settings.stt.provider;
+  const runSttTest = async (
+    overrideSettings?: RendererSettings,
+  ): Promise<{ ok: boolean; message: string; latencyMs?: number }> => {
+    const activeSettings = overrideSettings ?? settings;
+    const activeProvider = activeSettings.stt.provider;
+    if (!isCloudSttProvider(activeProvider)) {
+      return { ok: false, message: "Select a cloud speech provider to verify an API key." };
+    }
     const meta = STT_PROVIDER_CATALOG[activeProvider];
-    setSttTesting(true);
-    setSttTestResult(null);
+    const model = activeSettings.stt.model || STT_DEFAULT_MODELS[activeProvider];
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     try {
       const wav = createSyntheticTestWav(0.5, 16000);
       const res = await window.eave.stt.transcribe({
         provider: activeProvider,
-        model: settings.stt.model || STT_DEFAULT_MODELS[activeProvider],
-        language: settings.stt.language || "auto",
+        model,
+        language: activeSettings.stt.language || "auto",
         wav,
         requestId: `settings-stt-test-${Date.now()}`,
       });
@@ -334,24 +341,23 @@ export function SettingsPanel({
         Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0),
       );
       if (res.cancelled) {
-        setSttTestResult({ ok: false, message: "Speech test cancelled." });
-      } else if (res.error) {
-        setSttTestResult({ ok: false, message: res.error });
-      } else {
-        setSttTestResult({
-          ok: true,
-          message: `Connected to ${meta.shortLabel} (${settings.stt.model || STT_DEFAULT_MODELS[activeProvider]}) · ${elapsedMs} ms round-trip.`,
-        });
+        return { ok: false, message: "Speech verification cancelled." };
       }
+      if (res.error) {
+        return { ok: false, message: res.error, latencyMs: elapsedMs };
+      }
+      return {
+        ok: true,
+        message: `Connected to ${meta.shortLabel} (${model}) — ready for live speech.`,
+        latencyMs: elapsedMs,
+      };
     } catch (err) {
-      setSttTestResult({
+      return {
         ok: false,
         message:
           sanitizeErrorText(err) ||
           `Could not reach ${meta.shortLabel} speech recognition. Check your key and connection.`,
-      });
-    } finally {
-      setSttTesting(false);
+      };
     }
   };
 
@@ -368,7 +374,6 @@ export function SettingsPanel({
         },
       });
       setCareer(saved);
-      setSttTestResult(null);
       feedback.success("External AI processing enabled", "stt:consent-enabled");
     } catch (err) {
       feedback.error(
@@ -1130,8 +1135,6 @@ export function SettingsPanel({
               const sttMeta = STT_PROVIDER_CATALOG[sttProvider];
               const isCloudStt = isCloudSttProvider(sttProvider);
               const apiKeyProvider = sttMeta.apiKeyProvider;
-              const sttKeyConfigured =
-                !apiKeyProvider || Boolean(settings.apiKeyStatus[apiKeyProvider]?.configured);
               const externalBlocked = Boolean(
                 isCloudStt && career && !career.contextSettings.allowExternalAiProcessing,
               );
@@ -1140,34 +1143,155 @@ export function SettingsPanel({
               if (settings.stt.model && !presetModels.includes(settings.stt.model)) {
                 modelOptions.unshift([settings.stt.model, `${settings.stt.model} (custom)`]);
               }
+              const providerCards: Array<{
+                id: SttProviderId;
+                badge?: string;
+                speed: string;
+                note: string;
+              }> = [
+                {
+                  id: "groq",
+                  badge: "Recommended · Free",
+                  speed: "~200 ms",
+                  note: "Whisper Large V3 Turbo · best speed & free quota",
+                },
+                {
+                  id: "nvidia",
+                  badge: "Reuses NVIDIA key",
+                  speed: "Fast",
+                  note: "Parakeet ASR via NVCF · uses your nvapi- key",
+                },
+                {
+                  id: "deepgram",
+                  badge: "Nova-3",
+                  speed: "~150–300 ms",
+                  note: "Purpose-built low-latency speech recognition",
+                },
+                {
+                  id: "fireworks",
+                  badge: "Shared key",
+                  speed: "~200 ms",
+                  note: "Serverless Whisper Turbo inference",
+                },
+                {
+                  id: "gemini",
+                  badge: "Free tier · Shared",
+                  speed: "Fast",
+                  note: "Multimodal transcription using your Gemini key",
+                },
+                {
+                  id: "openai",
+                  badge: "Shared key",
+                  speed: "Fast",
+                  note: "GPT-4o Transcribe & Whisper API",
+                },
+                {
+                  id: "local-whisper",
+                  badge: "Offline · No key",
+                  speed: "CPU",
+                  note: "100% private on-device model (~43 MB download)",
+                },
+              ];
+              const freeTierBadge =
+                sttProvider === "groq"
+                  ? "Free tier · Shared with AI"
+                  : sttProvider === "nvidia"
+                    ? "Reuses NVIDIA key"
+                    : sttProvider === "gemini"
+                      ? "Free tier · Shared with AI"
+                      : sttMeta.sharedWithLlm
+                        ? "Shared with AI"
+                        : undefined;
               return (
                 <SectionShell
                   title="Speech recognition"
-                  description="Choose how Eave transcribes spoken audio in Conversation, Interview Prep, and Live Interview. Pick a fast online provider for sub-second speed, or Local Whisper for offline CPU privacy."
+                  description="Choose how Eave transcribes spoken audio in Conversation, Interview Prep, and Live Interview. Paste an API key once and Eave verifies it live."
                 >
+                  <SettingGroup title="Transcription provider">
+                    <div
+                      role="radiogroup"
+                      aria-label="Transcription provider"
+                      className="grid grid-cols-1 gap-2 py-3 sm:grid-cols-2"
+                    >
+                      {providerCards.map((card) => {
+                        const meta = STT_PROVIDER_CATALOG[card.id];
+                        const selected = sttProvider === card.id;
+                        const keyReady =
+                          !meta.apiKeyProvider ||
+                          Boolean(settings.apiKeyStatus[meta.apiKeyProvider]?.configured);
+                        return (
+                          <button
+                            key={card.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            data-testid={`stt-provider-card-${card.id}`}
+                            onClick={() => void handleSttProviderChange(card.id)}
+                            className={`flex flex-col items-start rounded-xl border px-3.5 py-2.5 text-left transition-all ${FOCUS_RING} ${
+                              selected
+                                ? "border-accent bg-accent-tint/65 shadow-surface"
+                                : "border-line-subtle bg-bg-surface hover:border-line-strong hover:bg-bg-subtle"
+                            }`}
+                          >
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span className="font-body-strong text-ink-primary">
+                                {meta.shortLabel}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-caption2 font-medium ${
+                                  meta.isLocal
+                                    ? "bg-bg-elevated text-ink-secondary"
+                                    : keyReady
+                                      ? "bg-state-success-soft text-state-success"
+                                      : "bg-bg-elevated text-ink-muted"
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    meta.isLocal
+                                      ? "bg-ink-secondary"
+                                      : keyReady
+                                        ? "bg-state-success"
+                                        : "bg-ink-muted/60"
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {meta.isLocal ? "Offline" : keyReady ? "Ready" : "Key needed"}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-caption2">
+                              {card.badge && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-medium ${
+                                    selected
+                                      ? "bg-accent-soft text-accent-text"
+                                      : "bg-bg-elevated text-ink-secondary"
+                                  }`}
+                                >
+                                  {card.badge}
+                                </span>
+                              )}
+                              <span className="text-ink-muted">{card.speed}</span>
+                            </div>
+                            <p className="mt-1 font-caption2 leading-snug text-ink-muted">
+                              {card.note}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </SettingGroup>
+
                   <SettingGroup>
                     <div className="space-y-4 py-3.5">
-                      <Field label="Transcription provider" hint={sttMeta.description}>
-                        <Select
-                          value={sttProvider}
-                          onChange={(e) => void handleSttProviderChange(e.target.value as SttProviderId)}
-                          options={[
-                            ["groq", "Groq Cloud — Ultra-fast (~200 ms, free tier)"],
-                            ["deepgram", "Deepgram — Ultra-fast Nova-3 (~150–300 ms)"],
-                            ["fireworks", "Fireworks AI — Ultra-fast Whisper (~200 ms)"],
-                            ["gemini", "Google Gemini — Fast (reuses Gemini key)"],
-                            ["openai", "OpenAI Cloud — GPT-4o Transcribe / Whisper"],
-                            ["local-whisper", "Local Whisper — Offline on-device (CPU, no key)"],
-                          ]}
-                        />
-                      </Field>
-
-                      {settings.llm.provider === "nvidia" && (
+                      {settings.llm.provider === "nvidia" && sttProvider !== "nvidia" && (
                         <Notice
                           tone="info"
                           compact
-                          title="Speech is configured separately from NVIDIA NIM chat"
-                          message="NVIDIA NIM's hosted chat API (integrate.api.nvidia.com/v1) handles text chat only. NVIDIA Parakeet/Nemotron ASR requires Riva gRPC or a self-hosted GPU container, so Eave uses Local Whisper or your chosen online speech provider independently."
+                          title="Already have an NVIDIA Build key?"
+                          message="Select NVIDIA Build (Parakeet) above to reuse your nvapi- key for speech-to-text via NVCF, or keep Groq Cloud (free ~200 ms Whisper) or Local Whisper."
                         />
                       )}
 
@@ -1178,7 +1302,7 @@ export function SettingsPanel({
                             tone="info"
                             compact
                             title="Need faster transcription?"
-                            message="Local Whisper runs on your laptop CPU and can take several seconds per utterance. Switch to Groq, Deepgram, Fireworks AI, Google Gemini, or OpenAI above for sub-second online speed."
+                            message="Local Whisper runs on your laptop CPU and can take several seconds per utterance. Switch to Groq, NVIDIA Build (Parakeet), Deepgram, Fireworks AI, Google Gemini, or OpenAI above for fast online speed."
                           />
                         </>
                       ) : (
@@ -1195,6 +1319,7 @@ export function SettingsPanel({
                             <SecureKeyField
                               provider={apiKeyProvider}
                               label={sttMeta.shortLabel}
+                              freeTierBadge={freeTierBadge}
                               description={
                                 sttMeta.sharedWithLlm
                                   ? `Shared with ${sttMeta.shortLabel} in AI providers — enter once and use for both speech and AI.`
@@ -1209,9 +1334,15 @@ export function SettingsPanel({
                                 }
                               }
                               keyStorageEncrypted={settings.keyStorageEncrypted}
+                              verifyLabel="Verify key"
+                              verifyDisabledReason={
+                                externalBlocked
+                                  ? "Enable External AI processing below to verify this key live."
+                                  : undefined
+                              }
+                              onVerify={(next) => runSttTest(next)}
                               onSaved={(next) => {
                                 setSettings(next);
-                                setSttTestResult(null);
                               }}
                             />
                           )}
@@ -1235,28 +1366,9 @@ export function SettingsPanel({
                             />
                           )}
 
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line-subtle bg-bg-surface px-3.5 py-2.5">
-                            <p className="min-w-0 flex-1 font-caption2 leading-relaxed text-ink-muted">
-                              Utterances are sent directly over HTTPS to {sttMeta.label} ({sttMeta.speedTag}).
-                            </p>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              loading={sttTesting}
-                              disabled={!sttKeyConfigured || externalBlocked}
-                              onClick={() => void runSttTest()}
-                            >
-                              Test transcription
-                            </Button>
-                          </div>
-
-                          {sttTestResult && (
-                            <Notice
-                              tone={sttTestResult.ok ? "success" : "error"}
-                              compact
-                              message={sttTestResult.message}
-                            />
-                          )}
+                          <p className="font-caption2 leading-relaxed text-ink-muted">
+                            Short voice utterances are sent directly over HTTPS to {sttMeta.label} ({sttMeta.speedTag}) and are never stored on disk by Eave.
+                          </p>
                         </>
                       )}
 
@@ -1275,6 +1387,51 @@ export function SettingsPanel({
                           placeholder="auto"
                         />
                       </Field>
+                    </div>
+                  </SettingGroup>
+
+                  <SettingGroup title="Live Interview attribution &amp; capture status">
+                    <div
+                      data-testid="speech-attribution-status-card"
+                      className="grid grid-cols-1 gap-2 py-3 text-ink-secondary sm:grid-cols-2 font-caption1"
+                    >
+                      <div className="rounded-lg border border-line-subtle bg-bg-subtle px-3 py-2">
+                        <div className="font-caption2 text-ink-muted">STT provider / model</div>
+                        <div className="mt-0.5 font-medium text-ink-primary">
+                          {sttMeta.shortLabel} · {settings.stt.model || STT_DEFAULT_MODELS[sttProvider]}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-line-subtle bg-bg-subtle px-3 py-2">
+                        <div className="font-caption2 text-ink-muted">Microphone source</div>
+                        <div className="mt-0.5 font-medium text-ink-primary">
+                          {settings.capture.micEnabled ? "Enabled (your voice)" : "Disabled"}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-line-subtle bg-bg-subtle px-3 py-2">
+                        <div className="font-caption2 text-ink-muted">System / call audio</div>
+                        <div className="mt-0.5 font-medium text-ink-primary">
+                          {!settings.capture.systemEnabled
+                            ? "Off (mic-only mode)"
+                            : sysCaps?.available
+                              ? sysCaps.sourceLabel
+                              : sysCaps?.backend === "unavailable"
+                                ? "Unavailable on this host"
+                                : "Display loopback fallback"}
+                        </div>
+                        {settings.capture.systemEnabled && sysCaps?.available && !sysCaps.requiresScreenSharePrompt && (
+                          <div className="mt-0.5 font-caption2 text-state-success">
+                            No screen sharing required
+                          </div>
+                        )}
+                      </div>
+                      <div className="rounded-lg border border-line-subtle bg-bg-subtle px-3 py-2">
+                        <div className="font-caption2 text-ink-muted">Speaker attribution &amp; questions</div>
+                        <div className="mt-0.5 font-medium text-ink-primary">
+                          {settings.capture.systemEnabled && (sysCaps?.available || sysCaps?.backend !== "unavailable")
+                            ? "Dual-channel ready (Interviewer vs You)"
+                            : "Limited — mic only (no separate interviewer channel)"}
+                        </div>
+                      </div>
                     </div>
                   </SettingGroup>
 

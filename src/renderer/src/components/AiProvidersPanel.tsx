@@ -670,6 +670,27 @@ export function AiProvidersPanel({
                   keyUrlLabel={selectedMeta.apiKeyUrlLabel}
                   status={settings.apiKeyStatus[selectedMeta.apiKeyProvider]}
                   keyStorageEncrypted={settings.keyStorageEncrypted}
+                  verifyLabel="Test key"
+                  onVerify={async (next) => {
+                    const effectiveSettings = next ?? settings;
+                    const model =
+                      modelDraft.trim() ||
+                      getProviderSelectedModel(effectiveSettings.llm, selectedProvider);
+                    const res = await window.eave.llm.test(selectedProvider, model);
+                    setTestResults((prev) => ({ ...prev, [selectedProvider]: res }));
+                    if (res.ok) {
+                      feedback.resolveBannersByPrefix("ai:");
+                    }
+                    return {
+                      ok: res.ok,
+                      message:
+                        res.message ||
+                        (res.ok
+                          ? `Connected to ${selectedMeta.name} (${model}).`
+                          : `${selectedMeta.name} rejected the key or request.`),
+                      latencyMs: res.latencyMs ?? undefined,
+                    };
+                  }}
                   onSaved={(next) => {
                     onSettingsUpdated(next);
                     setTestResults((prev) => {

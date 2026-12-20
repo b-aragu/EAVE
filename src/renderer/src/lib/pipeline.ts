@@ -1,8 +1,11 @@
 import type {
   AnswerDraft,
   ConversationThread,
+  LiveAudioSegmentDiagnostic,
   RendererSettings,
+  SourceChannel,
   Speaker,
+  SttErrorCategory,
   TranscriptEntry,
   ConversationTurn,
   InputSource,
@@ -39,15 +42,32 @@ import {
 } from "../../../shared/summary";
 import { isAiReady } from "./readiness";
 import {
+  CategorizedSttError,
+  classifySttError,
   formatProviderError,
   formatSttError,
   type FormattedFeedback,
 } from "../../../shared/feedback";
-import { AudioEngine, type AudioChannelStatus, type AudioEngineOptions } from "./audio";
+import {
+  attributeUtterance,
+  type RecentTranscriptTurn,
+  type SpeakerAttributionResult,
+  type TtsFeedbackContext,
+} from "../../../shared/speakerAttribution";
+import {
+  analyzeUtteranceIntent,
+  type UtteranceIntentAnalysis,
+} from "../../../shared/interviewConversation";
+import {
+  AudioEngine,
+  type AudioChannelStatus,
+  type AudioEngineOptions,
+  type EmittedUtteranceMeta,
+} from "./audio";
 import { transcribeUtterance } from "./stt";
 import { requestAnswer, requestSummary } from "./llm";
-import { looksLikeQuestion } from "./questions";
 import { terminateLocalWhisper, warmupLocalWhisper } from "./localWhisperClient";
+import { ttsController } from "./ttsController";
 
 export interface AudioEngineLike {
   start: () => Promise<void>;
@@ -119,6 +139,12 @@ export interface PipelineDeps {
   createId?: () => string;
   /** Optional override for auto-answer debounce (default: 2500ms). Set to 0 to disable. */
   autoAnswerDebounceMs?: number;
+  /** Optional override for bounded STT auto-retry backoff (default: [900, 2200]). */
+  retryBackoffMs?: number[];
+  /** Optional override for max automatic STT retries on retryable errors (default: 2). */
+  maxAutoRetries?: number;
+  /** Optional TTS feedback state provider to suppress Eave's own read-aloud echo. */
+  getTtsFeedbackState?: () => TtsFeedbackContext;
 }
 
 export interface AnswerOptions {
@@ -143,6 +169,10 @@ export interface PipelineCallbacks {
   onTranscript: (e: TranscriptEntry) => void;
   onLevel?: (speaker: Speaker, level: number) => void;
   onChannelStatus?: (status: AudioChannelStatus) => void;
+  onSegmentDiagnosticsChange?: (
+    diagnostics: readonly LiveAudioSegmentDiagnostic[],
+    summary: { queued: number; transcribing: number; retrying: number; failed: number },
+  ) => void;
   onAllSourcesDisconnected?: () => void;
   onTranscribing?: (active: boolean) => void;
   onStatus: (s: string) => void;
@@ -194,6 +224,31 @@ const MAX_REQUEST_HISTORY_TURNS = DEFAULT_MAX_HISTORY_TURNS;
 const MAX_DRAFTS_PER_ANSWER = 8;
 const MAX_SESSION_TRANSITIONS = 20;
 export const MAX_INFLIGHT_TRANSCRIPTIONS = 3;
+export const MAX_QUEUED_SEGMENTS = 12;
+const MAX_FAILED_SEGMENTS_STORED = 10;
+const MAX_SEGMENT_DIAGNOSTICS = 50;
+
+interface PendingUtteranceSlot {
+  segmentId: string;
+  sourceChannel: SourceChannel;
+  text: string;
+  attribution: SpeakerAttributionResult;
+  intent: UtteranceIntentAnalysis;
+  meta?: EmittedUtteranceMeta;
+}
+
+interface QueuedAudioJob {
+  seq: number;
+  segmentId: string;
+  speaker: Speaker;
+  sourceChannel: SourceChannel;
+  samples: Float32Array;
+  meta?: EmittedUtteranceMeta;
+  generationAtStart: number;
+  audioSeqAtStart: number;
+  retryCount: number;
+  isManualRecovery?: boolean;
+}
 
 export function createInitialSessionDiagnostics(): SessionDiagnosticsState {
   return {
@@ -235,7 +290,23 @@ export class Pipeline {
   private activeTranscriptions = 0;
   private utteranceSeqCounter = 0;
   private nextEmitSeq = 0;
-  private pendingUtterances = new Map<number, { speaker: Speaker; text: string } | null>();
+  private pendingUtterances = new Map<number, PendingUtteranceSlot | null>();
+  private queuedSegments: QueuedAudioJob[] = [];
+  private failedSegments = new Map<
+    string,
+    {
+      speaker: Speaker;
+      sourceChannel: SourceChannel;
+      samples: Float32Array;
+      meta?: EmittedUtteranceMeta;
+    }
+  >();
+  private segmentDiagnostics: LiveAudioSegmentDiagnostic[] = [];
+  private committedSegmentIds = new Set<string>();
+  private recentAttributedTurns: RecentTranscriptTurn[] = [];
+  private lastChannelStatus: AudioChannelStatus = { micActive: false, systemActive: false };
+  private hasReportedChannelStatus = false;
+  private lastAutoAnsweredQuestion: { fingerprint: string; ts: number } | null = null;
   private lastUtterance: { speaker: Speaker; text: string; ts: number } | null = null;
   private history: ConversationTurn[] = [];
   private openingGoalTurn: ConversationTurn | null = null;
@@ -266,6 +337,9 @@ export class Pipeline {
   private readonly invalidateSessionFn: (generation: number) => void;
   private readonly createId: () => string;
   private readonly autoAnswerDebounceMs: number;
+  private readonly retryBackoffMs: number[];
+  private readonly maxAutoRetries: number;
+  private readonly getTtsFeedbackFn: () => TtsFeedbackContext;
 
   constructor(
     private cb: PipelineCallbacks,
@@ -290,6 +364,9 @@ export class Pipeline {
       });
     this.createId = deps?.createId ?? (() => crypto.randomUUID());
     this.autoAnswerDebounceMs = deps?.autoAnswerDebounceMs ?? 2500;
+    this.retryBackoffMs = deps?.retryBackoffMs ?? [900, 2200];
+    this.maxAutoRetries = deps?.maxAutoRetries ?? 2;
+    this.getTtsFeedbackFn = deps?.getTtsFeedbackState ?? (() => ttsController.getFeedbackState());
   }
 
   get running(): boolean {
@@ -425,6 +502,7 @@ export class Pipeline {
     this.utteranceSeqCounter = 0;
     this.nextEmitSeq = 0;
     this.pendingUtterances.clear();
+    this.queuedSegments = [];
     this.cb.onTranscribing?.(false);
 
     // H3: Clear auto-answer debounce timer
@@ -443,11 +521,59 @@ export class Pipeline {
       }
     }
     this.audioActive = false;
+    this.lastChannelStatus = { micActive: false, systemActive: false };
     if (clearHandlers) {
       this.cb.onChannelStatus?.({ micActive: false, systemActive: false });
       this.cb.onLevel?.("you", 0);
       this.cb.onLevel?.("them", 0);
     }
+    this.emitSegmentDiagnostics();
+  }
+
+  private emitSegmentDiagnostics(): void {
+    let transcribing = 0;
+    let retrying = 0;
+    for (const d of this.segmentDiagnostics) {
+      if (d.status === "transcribing") transcribing += 1;
+      else if (d.status === "retrying") retrying += 1;
+    }
+    this.cb.onSegmentDiagnosticsChange?.([...this.segmentDiagnostics], {
+      queued: this.queuedSegments.length,
+      transcribing,
+      retrying,
+      failed: this.failedSegments.size,
+    });
+  }
+
+  private upsertSegmentDiagnostic(next: LiveAudioSegmentDiagnostic): void {
+    const idx = this.segmentDiagnostics.findIndex((d) => d.segmentId === next.segmentId);
+    if (idx >= 0) {
+      this.segmentDiagnostics[idx] = next;
+    } else {
+      this.segmentDiagnostics.push(next);
+      if (this.segmentDiagnostics.length > MAX_SEGMENT_DIAGNOSTICS) {
+        this.segmentDiagnostics = this.segmentDiagnostics.slice(-MAX_SEGMENT_DIAGNOSTICS);
+      }
+    }
+    this.emitSegmentDiagnostics();
+  }
+
+  private patchSegmentDiagnostic(
+    segmentId: string,
+    patch: Partial<LiveAudioSegmentDiagnostic>,
+  ): void {
+    const idx = this.segmentDiagnostics.findIndex((d) => d.segmentId === segmentId);
+    if (idx < 0) return;
+    this.segmentDiagnostics[idx] = { ...this.segmentDiagnostics[idx], ...patch };
+    this.emitSegmentDiagnostics();
+  }
+
+  getSegmentDiagnostics(): readonly LiveAudioSegmentDiagnostic[] {
+    return this.segmentDiagnostics;
+  }
+
+  getFailedSegmentCount(): number {
+    return this.failedSegments.size;
   }
 
   private async initializeAudioForCurrentSession(myGeneration: number): Promise<boolean> {
@@ -461,9 +587,9 @@ export class Pipeline {
       micDeviceId: s.capture.micDeviceId,
       vadThreshold: s.capture.vadThreshold,
       silenceMs: s.capture.silenceMs,
-      onUtterance: (speaker, samples) => {
+      onUtterance: (speaker, samples, meta) => {
         if (this.audioStartSeq !== myAudioSeq) return;
-        void this.handleUtterance(speaker, samples, myGeneration);
+        void this.handleUtterance(speaker, samples, myGeneration, meta);
       },
       onLevel: (speaker, level) => {
         if (
@@ -486,6 +612,8 @@ export class Pipeline {
       },
       onChannelStatus: (status) => {
         if (this.sessionGeneration === myGeneration && this.audioStartSeq === myAudioSeq) {
+          this.hasReportedChannelStatus = true;
+          this.lastChannelStatus = status;
           this.cb.onChannelStatus?.(status);
         }
       },
@@ -775,35 +903,166 @@ export class Pipeline {
     this.engine?.updateTuning?.(patch);
   }
 
+  /** Retries all preserved failed audio segments for the current active session without duplicating entries. */
+  async retryFailedSegments(): Promise<number> {
+    if (this.sessionState !== "active" || !this.activeSessionId || this.failedSegments.size === 0) {
+      return 0;
+    }
+    const entries = Array.from(this.failedSegments.entries());
+    const gen = this.sessionGeneration;
+    const audioSeq = this.audioStartSeq;
+    for (const [segmentId, saved] of entries) {
+      const job: QueuedAudioJob = {
+        seq: -1, // Out-of-band manual recovery bypasses old ordered slot
+        segmentId,
+        speaker: saved.speaker,
+        sourceChannel: saved.sourceChannel,
+        samples: saved.samples,
+        meta: saved.meta,
+        generationAtStart: gen,
+        audioSeqAtStart: audioSeq,
+        retryCount: 0,
+        isManualRecovery: true,
+      };
+      this.enqueueOrRunJob(job);
+    }
+    return entries.length;
+  }
+
+  /** Discards a failed segment's buffered audio cleanly when the user no longer needs it. */
+  discardFailedSegment(segmentId: string): boolean {
+    const removed = this.failedSegments.delete(segmentId);
+    if (removed) {
+      this.patchSegmentDiagnostic(segmentId, { status: "discarded" });
+    }
+    return removed;
+  }
+
   private async handleUtterance(
     speaker: Speaker,
     samples: Float32Array,
     generationAtStart: number,
+    meta?: EmittedUtteranceMeta,
   ): Promise<void> {
-    if (
-      !this.isGenerationActive(generationAtStart) ||
-      !this.audioActive ||
-      this.activeTranscriptions >= MAX_INFLIGHT_TRANSCRIPTIONS
-    ) {
+    if (!this.isGenerationActive(generationAtStart) || !this.audioActive) {
       this.diagnostics.rejectedStaleResults += 1;
       return;
     }
 
     const audioSeqAtStart = this.audioStartSeq;
     const seq = this.utteranceSeqCounter++;
+    const sourceChannel: SourceChannel =
+      meta?.sourceChannel ?? (speaker === "them" ? "system" : "mic");
+    const segmentId = meta?.segmentId ?? `seg-${seq}-${Date.now()}`;
+    const s = this.cb.getSettings();
+    const endedAt = meta?.endedAt ?? Date.now();
+    const startedAt =
+      meta?.startedAt ?? endedAt - Math.round((samples.length / 16000) * 1000);
+
+    const job: QueuedAudioJob = {
+      seq,
+      segmentId,
+      speaker,
+      sourceChannel,
+      samples,
+      meta,
+      generationAtStart,
+      audioSeqAtStart,
+      retryCount: 0,
+    };
+
+    this.upsertSegmentDiagnostic({
+      segmentId,
+      sourceId: meta?.sourceId ?? (sourceChannel === "system" ? "system-audio" : "mic"),
+      sourceChannel,
+      deviceLabel: meta?.deviceLabel ?? (sourceChannel === "system" ? "System audio" : "Microphone"),
+      startedAt,
+      endedAt,
+      durationMs: meta?.durationMs ?? Math.round((samples.length / 16000) * 1000),
+      sampleRate: 16000,
+      channels: 1,
+      encodingFormat: "pcm_s16_wav",
+      byteSize: 44 + samples.length * 2,
+      sttProvider: s.stt.provider,
+      sttModel: s.stt.model,
+      status: this.activeTranscriptions < MAX_INFLIGHT_TRANSCRIPTIONS ? "transcribing" : "queued",
+      retryCount: 0,
+      latencyMs: null,
+    });
+
+    this.enqueueOrRunJob(job);
+  }
+
+  private enqueueOrRunJob(job: QueuedAudioJob): void {
+    if (this.activeTranscriptions >= MAX_INFLIGHT_TRANSCRIPTIONS) {
+      if (this.queuedSegments.length >= MAX_QUEUED_SEGMENTS) {
+        const evicted = this.queuedSegments.shift();
+        if (evicted) {
+          this.patchSegmentDiagnostic(evicted.segmentId, {
+            status: "discarded",
+            failureMessage: "Queue full; older buffered segment dropped.",
+          });
+          if (!evicted.isManualRecovery && evicted.seq >= 0) {
+            this.pendingUtterances.set(evicted.seq, null);
+            this.drainPendingUtterances();
+          }
+        }
+      }
+      this.patchSegmentDiagnostic(job.segmentId, { status: "queued" });
+      this.queuedSegments.push(job);
+      return;
+    }
+    void this.runAudioJob(job);
+  }
+
+  private pumpNextQueuedJob(): void {
+    while (
+      this.activeTranscriptions < MAX_INFLIGHT_TRANSCRIPTIONS &&
+      this.queuedSegments.length > 0 &&
+      this.sessionState === "active"
+    ) {
+      const next = this.queuedSegments.shift();
+      if (!next) break;
+      if (
+        !this.isGenerationActive(next.generationAtStart) ||
+        (!next.isManualRecovery && next.audioSeqAtStart !== this.audioStartSeq)
+      ) {
+        this.patchSegmentDiagnostic(next.segmentId, { status: "discarded" });
+        continue;
+      }
+      void this.runAudioJob(next);
+    }
+  }
+
+  private async runAudioJob(job: QueuedAudioJob): Promise<void> {
+    if (
+      !this.isGenerationActive(job.generationAtStart) ||
+      (!job.isManualRecovery && (!this.audioActive || job.audioSeqAtStart !== this.audioStartSeq))
+    ) {
+      this.diagnostics.rejectedStaleResults += 1;
+      this.patchSegmentDiagnostic(job.segmentId, { status: "discarded" });
+      return;
+    }
+
     const controller = new AbortController();
     this.transcriptionControllers.push(controller);
     this.activeTranscriptions += 1;
     this.cb.onTranscribing?.(true);
+    this.patchSegmentDiagnostic(job.segmentId, {
+      status: job.retryCount > 0 ? "retrying" : "transcribing",
+      retryCount: job.retryCount,
+    });
 
+    const startedMs = Date.now();
     let text = "";
     let onAbort: (() => void) | null = null;
     try {
       const ctx = this.cb.getSessionContext?.();
+      const s = this.cb.getSettings();
       const raw = await Promise.race([
-        this.transcribeFn(this.cb.getSettings(), speaker, samples, controller.signal, {
+        this.transcribeFn(s, job.speaker, job.samples, controller.signal, {
           requestId: this.createId(),
-          sessionGeneration: generationAtStart,
+          sessionGeneration: job.generationAtStart,
           userConfirmedExternalSend: Boolean(ctx?.liveInterviewContext?.externalAiConsented),
         }),
         new Promise<never>((_, reject) => {
@@ -812,19 +1071,188 @@ export class Pipeline {
         }),
       ]);
       text = sanitizeTranscriptText(raw);
+      const latencyMs = Date.now() - startedMs;
+
+      if (
+        !this.isGenerationActive(job.generationAtStart) ||
+        (!job.isManualRecovery && job.audioSeqAtStart !== this.audioStartSeq)
+      ) {
+        if (text) this.diagnostics.rejectedStaleResults += 1;
+        this.patchSegmentDiagnostic(job.segmentId, { status: "discarded", latencyMs });
+        return;
+      }
+
+      // Remove from failed buffer if recovery succeeded
+      this.failedSegments.delete(job.segmentId);
+
+      if (!text) {
+        this.patchSegmentDiagnostic(job.segmentId, {
+          status: "succeeded",
+          latencyMs,
+          suppressedReason: "whisper-hallucination",
+        });
+        if (!job.isManualRecovery && job.seq >= 0) {
+          this.pendingUtterances.set(job.seq, null);
+          this.drainPendingUtterances();
+        }
+        return;
+      }
+
+      const systemActive = this.hasReportedChannelStatus
+        ? this.lastChannelStatus.systemActive
+        : Boolean(s.capture?.systemEnabled);
+      const isLiveInterview =
+        s.context.persona === "interview" || Boolean(ctx?.liveInterviewContext?.locked);
+
+      const attribution = attributeUtterance({
+        sourceChannel: job.sourceChannel,
+        text,
+        systemAudioActive: systemActive,
+        configuredInterviewerName: ctx?.liveInterviewContext?.interviewerName,
+        isLiveInterview,
+        meta: job.meta,
+        recentTurns: this.recentAttributedTurns,
+        recentSystemPeakRms: job.meta?.recentSystemPeakRms ?? 0,
+        tts: this.getTtsFeedbackFn(),
+      });
+
+      if (attribution.suppressedAsEcho) {
+        this.patchSegmentDiagnostic(job.segmentId, {
+          status: "succeeded",
+          latencyMs,
+          speakerRole: attribution.role,
+          attributionConfidence: attribution.confidence,
+          suppressedReason: attribution.suppressedReason,
+        });
+        if (!job.isManualRecovery && job.seq >= 0) {
+          this.pendingUtterances.set(job.seq, null);
+          this.drainPendingUtterances();
+        }
+        return;
+      }
+
+      const intent = analyzeUtteranceIntent(text, {
+        speakerRole: attribution.role,
+        attributionConfidence: attribution.confidence,
+        allowUserManualQuestion: false,
+      });
+
+      this.patchSegmentDiagnostic(job.segmentId, {
+        status: "succeeded",
+        latencyMs,
+        speakerRole: attribution.role,
+        attributionConfidence: attribution.confidence,
+        utteranceIntent: intent.intent,
+        questionDetected: intent.isQuestion,
+      });
+
+      if (job.isManualRecovery || job.seq < 0) {
+        this.commitTranscribedUtterance({
+          segmentId: job.segmentId,
+          sourceChannel: job.sourceChannel,
+          text,
+          attribution,
+          intent,
+          meta: job.meta,
+        });
+      } else {
+        this.pendingUtterances.set(job.seq, {
+          segmentId: job.segmentId,
+          sourceChannel: job.sourceChannel,
+          text,
+          attribution,
+          intent,
+          meta: job.meta,
+        });
+        this.drainPendingUtterances();
+      }
     } catch (err) {
+      const latencyMs = Date.now() - startedMs;
       const aborted = err instanceof DOMException && err.name === "AbortError";
-      if (!aborted && this.isGenerationActive(generationAtStart)) {
-        const provider = this.cb.getSettings().stt.provider;
-        const fb = formatSttError(provider, err);
+      if (aborted) {
+        this.patchSegmentDiagnostic(job.segmentId, { status: "discarded", latencyMs });
+        return;
+      }
+
+      const provider = this.cb.getSettings().stt.provider;
+      const errObj = err instanceof CategorizedSttError ? err : null;
+      const category: SttErrorCategory = classifySttError(provider, err);
+      const retryable =
+        errObj?.opts.retryable ??
+        (category === "rate-limit" ||
+          category === "server" ||
+          category === "timeout" ||
+          category === "network");
+      const fb = formatSttError(provider, err, {
+        status: errObj?.opts.httpStatus,
+        category,
+        retryAfterMs: errObj?.opts.retryAfterMs,
+      });
+
+      if (
+        retryable &&
+        job.retryCount < this.maxAutoRetries &&
+        this.isGenerationActive(job.generationAtStart) &&
+        (job.isManualRecovery || job.audioSeqAtStart === this.audioStartSeq)
+      ) {
+        const nextRetry = job.retryCount + 1;
+        const backoff = Math.min(
+          8000,
+          errObj?.opts.retryAfterMs ?? this.retryBackoffMs[job.retryCount] ?? 1500,
+        );
+        this.patchSegmentDiagnostic(job.segmentId, {
+          status: "retrying",
+          retryCount: nextRetry,
+          latencyMs,
+          failureCategory: category,
+          failureMessage: fb.message,
+          retryable: true,
+        });
+
+        await new Promise((r) => setTimeout(r, backoff));
+        if (
+          this.isGenerationActive(job.generationAtStart) &&
+          (job.isManualRecovery || (this.audioActive && job.audioSeqAtStart === this.audioStartSeq))
+        ) {
+          this.queuedSegments.unshift({ ...job, retryCount: nextRetry });
+          return;
+        }
+      }
+
+      // Preserve failed segment audio for manual recovery (bounded FIFO)
+      if (this.failedSegments.size >= MAX_FAILED_SEGMENTS_STORED) {
+        const oldestKey = this.failedSegments.keys().next().value;
+        if (oldestKey) this.failedSegments.delete(oldestKey);
+      }
+      this.failedSegments.set(job.segmentId, {
+        speaker: job.speaker,
+        sourceChannel: job.sourceChannel,
+        samples: job.samples,
+        meta: job.meta,
+      });
+
+      this.patchSegmentDiagnostic(job.segmentId, {
+        status: "failed",
+        retryCount: job.retryCount,
+        latencyMs,
+        failureCategory: category,
+        failureMessage: fb.message,
+        retryable,
+      });
+
+      if (this.isGenerationActive(job.generationAtStart)) {
         this.cb.onFeedback?.(fb);
         this.cb.onError(fb.message);
       }
-      if (this.isGenerationActive(generationAtStart) && audioSeqAtStart === this.audioStartSeq) {
-        this.pendingUtterances.set(seq, null);
+      if (
+        !job.isManualRecovery &&
+        job.seq >= 0 &&
+        this.isGenerationActive(job.generationAtStart) &&
+        job.audioSeqAtStart === this.audioStartSeq
+      ) {
+        this.pendingUtterances.set(job.seq, null);
         this.drainPendingUtterances();
       }
-      return;
     } finally {
       if (onAbort) {
         controller.signal.removeEventListener("abort", onAbort);
@@ -832,26 +1260,14 @@ export class Pipeline {
       const idx = this.transcriptionControllers.indexOf(controller);
       if (idx >= 0) this.transcriptionControllers.splice(idx, 1);
       if (
-        generationAtStart === this.sessionGeneration &&
-        audioSeqAtStart === this.audioStartSeq &&
+        job.generationAtStart === this.sessionGeneration &&
         this.sessionState === "active"
       ) {
         this.activeTranscriptions = Math.max(0, this.activeTranscriptions - 1);
         this.cb.onTranscribing?.(this.activeTranscriptions > 0);
       }
+      this.pumpNextQueuedJob();
     }
-
-    // Strict stale-result rejection after async transcription resolves
-    if (
-      !this.isGenerationActive(generationAtStart) ||
-      audioSeqAtStart !== this.audioStartSeq
-    ) {
-      if (text) this.diagnostics.rejectedStaleResults += 1;
-      return;
-    }
-
-    this.pendingUtterances.set(seq, text ? { speaker, text } : null);
-    this.drainPendingUtterances();
   }
 
   private drainPendingUtterances(): void {
@@ -860,13 +1276,18 @@ export class Pipeline {
       this.pendingUtterances.delete(this.nextEmitSeq);
       this.nextEmitSeq += 1;
       if (item) {
-        this.commitTranscribedUtterance(item.speaker, item.text);
+        this.commitTranscribedUtterance(item);
       }
     }
   }
 
-  private commitTranscribedUtterance(speaker: Speaker, text: string): void {
-    // Prevent repeated or overlapping partial segments from the same speaker within 6 seconds.
+  private commitTranscribedUtterance(slot: PendingUtteranceSlot): void {
+    if (this.committedSegmentIds.has(slot.segmentId)) {
+      return;
+    }
+
+    const { text, attribution, intent } = slot;
+    const legacySpeaker = attribution.legacySpeaker;
     const now = Date.now();
     const normNew = normalizeUtteranceForDedup(text);
     const normPrev = this.lastUtterance
@@ -874,7 +1295,7 @@ export class Pipeline {
       : "";
     if (
       this.lastUtterance &&
-      this.lastUtterance.speaker === speaker &&
+      this.lastUtterance.speaker === legacySpeaker &&
       now - this.lastUtterance.ts < 6000 &&
       normNew.length > 0 &&
       (normPrev === normNew ||
@@ -883,21 +1304,67 @@ export class Pipeline {
           normPrev.length >= 16 &&
           normNew.startsWith(normPrev)))
     ) {
+      this.patchSegmentDiagnostic(slot.segmentId, { suppressedReason: "duplicate" });
       return;
     }
-    if (isLikelyCrossSpeakerEcho(this.lastUtterance, speaker, text, now)) {
+    if (isLikelyCrossSpeakerEcho(this.lastUtterance, legacySpeaker, text, now)) {
+      this.patchSegmentDiagnostic(slot.segmentId, { suppressedReason: "cross-channel-bleed" });
       return;
     }
-    this.lastUtterance = { speaker, text, ts: now };
 
-    this.pushEntry(speaker, text, "live");
+    this.committedSegmentIds.add(slot.segmentId);
+    this.lastUtterance = { speaker: legacySpeaker, text, ts: now };
+    this.recentAttributedTurns.push({
+      speaker: legacySpeaker,
+      speakerRole: attribution.role,
+      text,
+      ts: now,
+    });
+    if (this.recentAttributedTurns.length > 16) {
+      this.recentAttributedTurns = this.recentAttributedTurns.slice(-16);
+    }
+
+    // Cancel any queued interviewer auto-answer once the user starts responding
+    if (attribution.role === "you" && !intent.isFiller && this.autoAnswerDebounceTimer) {
+      clearTimeout(this.autoAnswerDebounceTimer);
+      this.autoAnswerDebounceTimer = null;
+      this.pendingAutoAnswerContext = [];
+    }
+
+    this.pushEntry(legacySpeaker, text, "live", {
+      segmentId: slot.segmentId,
+      speakerRole: attribution.role,
+      attributionConfidence: attribution.confidence,
+      attributionReason: attribution.reason,
+      sourceChannel: slot.sourceChannel,
+      participantLabel: attribution.label,
+      utteranceIntent: intent.intent,
+      isQuestion: intent.isQuestion,
+      isFiller: intent.isFiller,
+    });
 
     const s = this.cb.getSettings();
     let triggeredAnswer = false;
-    if (speaker === "them" && s.behavior.autoAnswer) {
-      if (!s.behavior.autoAnswerQuestionsOnly || looksLikeQuestion(text)) {
-        // H3: Debounce/coalesce rapid "them" utterances to avoid auto-answer spam
-        this.scheduleAutoAnswer(text);
+    const isInterviewerTurn =
+      attribution.role === "interviewer" || attribution.role === "other";
+    if (isInterviewerTurn && s.behavior.autoAnswer) {
+      const qualifies = s.behavior.autoAnswerQuestionsOnly
+        ? intent.shouldAutoAnswer
+        : !intent.isFiller && !intent.isIncomplete && attribution.confidence !== "low";
+
+      if (qualifies) {
+        const isDuplicateQuestion =
+          this.lastAutoAnsweredQuestion &&
+          this.lastAutoAnsweredQuestion.fingerprint === intent.normalizedFingerprint &&
+          now - this.lastAutoAnsweredQuestion.ts < 25_000 &&
+          this.pendingAutoAnswerContext.length === 0;
+        if (!isDuplicateQuestion) {
+          this.scheduleAutoAnswer(text, intent);
+          triggeredAnswer = true;
+        }
+      } else if (intent.isIncomplete && this.pendingAutoAnswerContext.length > 0) {
+        // Extend coalesce window so multi-part paused interviewer clauses stay grouped
+        this.scheduleAutoAnswer(text, intent);
         triggeredAnswer = true;
       }
     }
@@ -906,8 +1373,8 @@ export class Pipeline {
     }
   }
 
-  /** H3: Schedule auto-answer with debounce to coalesce rapid utterances */
-  private scheduleAutoAnswer(text: string): void {
+  /** H3: Schedule auto-answer with debounce to coalesce rapid utterances & incomplete clauses */
+  private scheduleAutoAnswer(text: string, intent?: UtteranceIntentAnalysis): void {
     const myGeneration = this.sessionGeneration;
     this.pendingAutoAnswerContext.push(text);
     if (this.autoAnswerDebounceTimer) {
@@ -915,15 +1382,21 @@ export class Pipeline {
       this.autoAnswerDebounceTimer = null;
     }
     if (this.autoAnswerDebounceMs <= 0) {
-      // Debounce disabled - trigger immediately
       const combined = this.pendingAutoAnswerContext.join(" ");
       this.pendingAutoAnswerContext = [];
+      this.lastAutoAnsweredQuestion = {
+        fingerprint: analyzeUtteranceIntent(combined).normalizedFingerprint,
+        ts: Date.now(),
+      };
       this.answer(combined, {
         focusRole: "other",
         focusSource: "live",
         action: "answer",
       });
     } else {
+      const waitMs = intent?.isIncomplete
+        ? this.autoAnswerDebounceMs + 1400
+        : this.autoAnswerDebounceMs;
       this.autoAnswerDebounceTimer = setTimeout(() => {
         this.autoAnswerDebounceTimer = null;
         if (!this.isGenerationActive(myGeneration) || !this.audioActive) {
@@ -932,16 +1405,29 @@ export class Pipeline {
         }
         const combined = this.pendingAutoAnswerContext.join(" ");
         this.pendingAutoAnswerContext = [];
+        const analysis = analyzeUtteranceIntent(combined);
+        if (!analysis.isQuestion && this.cb.getSettings().behavior.autoAnswerQuestionsOnly) {
+          return;
+        }
+        this.lastAutoAnsweredQuestion = {
+          fingerprint: analysis.normalizedFingerprint,
+          ts: Date.now(),
+        };
         this.answer(combined, {
           focusRole: "other",
           focusSource: "live",
           action: "answer",
         });
-      }, this.autoAnswerDebounceMs);
+      }, waitMs);
     }
   }
 
-  private pushEntry(speaker: Speaker, text: string, source: InputSource = "live"): void {
+  private pushEntry(
+    speaker: Speaker,
+    text: string,
+    source: InputSource = "live",
+    meta?: Partial<TranscriptEntry>,
+  ): void {
     if (this.sessionState !== "active" || !this.activeSessionId) return;
     const entry: TranscriptEntry = {
       id: this.createId(),
@@ -952,6 +1438,7 @@ export class Pipeline {
       text,
       ts: Date.now(),
       final: true,
+      ...meta,
     };
     this.cb.onTranscript(entry);
     const turn: ConversationTurn = {
@@ -987,7 +1474,12 @@ export class Pipeline {
     // eslint-disable-next-line no-control-regex
     const sanitized = clean.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, "");
     if (!sanitized.trim()) return false;
-    this.pushEntry("you", sanitized, "manual");
+    this.pushEntry("you", sanitized, "manual", {
+      speakerRole: "you",
+      attributionConfidence: "high",
+      sourceChannel: "manual",
+      participantLabel: "You · Typed",
+    });
     return this.answer(sanitized, {
       focusRole: "user",
       focusSource: "manual",
@@ -1008,6 +1500,13 @@ export class Pipeline {
     }
     this.lastUtterance = null;
     this.lastCompletedAnswer = null;
+    this.failedSegments.clear();
+    this.queuedSegments = [];
+    this.segmentDiagnostics = [];
+    this.committedSegmentIds.clear();
+    this.recentAttributedTurns = [];
+    this.lastAutoAnsweredQuestion = null;
+    this.emitSegmentDiagnostics();
   }
 
   private appendDraftLineage(turnSeq: number, action: LlmRequestAction, text: string): void {

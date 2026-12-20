@@ -8,9 +8,99 @@ export type DeepPartial<T> = {
 
 export type Speaker = "you" | "them";
 
+export type SpeakerRole = "you" | "interviewer" | "other" | "unknown";
+export type AttributionConfidence = "high" | "medium" | "low";
+export type SourceChannel = "mic" | "system" | "manual";
+
+export type UtteranceIntent =
+  | "question"
+  | "follow-up"
+  | "statement"
+  | "greeting"
+  | "acknowledgement"
+  | "audio-check"
+  | "incomplete";
+
+export type InterviewConversationState =
+  | "idle"
+  | "listening"
+  | "interviewer-speaking"
+  | "question-detected"
+  | "waiting-for-response"
+  | "user-speaking"
+  | "processing-response"
+  | "answer-ready"
+  | "transcription-error"
+  | "capture-disconnected";
+
+export type SttErrorCategory =
+  | "missing-key"
+  | "auth"
+  | "rate-limit"
+  | "invalid-audio"
+  | "audio-too-large"
+  | "server"
+  | "timeout"
+  | "network"
+  | "consent-blocked"
+  | "unsupported-provider"
+  | "empty-response"
+  | "unknown";
+
+export type AudioSegmentStatus =
+  | "queued"
+  | "transcribing"
+  | "retrying"
+  | "succeeded"
+  | "failed"
+  | "discarded";
+
+export type SystemAudioBackendKind =
+  | "pipewire-loopback"
+  | "pulseaudio-monitor"
+  | "display-media"
+  | "disabled"
+  | "unavailable";
+
+export interface SystemAudioCapabilities {
+  available: boolean;
+  backend: SystemAudioBackendKind;
+  sourceLabel: string;
+  detail: string;
+  requiresScreenSharePrompt: boolean;
+}
+
+export interface LiveAudioSegmentDiagnostic {
+  segmentId: string;
+  sourceId: string;
+  sourceChannel: SourceChannel;
+  deviceLabel: string;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  sampleRate: number;
+  channels: number;
+  encodingFormat: "pcm_s16_wav" | "float32_raw";
+  byteSize: number;
+  sttProvider: SttProviderId;
+  sttModel: string;
+  status: AudioSegmentStatus;
+  retryCount: number;
+  latencyMs: number | null;
+  failureCategory?: SttErrorCategory | null;
+  failureMessage?: string | null;
+  retryable?: boolean;
+  speakerRole?: SpeakerRole;
+  attributionConfidence?: AttributionConfidence;
+  utteranceIntent?: UtteranceIntent;
+  questionDetected?: boolean;
+  suppressedReason?: "cross-channel-bleed" | "tts-feedback" | "whisper-hallucination" | "duplicate";
+}
+
 export type SttProviderId =
   | "local-whisper" // in-renderer, transformers.js (Whisper) — private, no key
   | "groq" // Groq whisper-large-v3-turbo — ultra-fast cloud
+  | "nvidia" // NVIDIA Build Parakeet ASR via NVCF — reuses NVIDIA key
   | "deepgram" // Deepgram Nova-3 — ultra-fast streaming/prerecorded cloud
   | "fireworks" // Fireworks AI Whisper Turbo — ultra-fast cloud
   | "gemini" // Google Gemini audio transcription (reuses Gemini key)
@@ -580,6 +670,7 @@ export const LLM_MODEL_SUGGESTIONS: Record<LlmProviderId, string[]> = {
 export const STT_DEFAULT_MODELS: Record<SttProviderId, string> = {
   "local-whisper": "Xenova/whisper-tiny.en",
   groq: "whisper-large-v3-turbo",
+  nvidia: "nvidia/parakeet-tdt-0.6b-v2",
   deepgram: "nova-3",
   fireworks: "whisper-v3-turbo",
   gemini: "gemini-2.5-flash-lite",
@@ -595,6 +686,7 @@ export const STT_MODEL_SUGGESTIONS: Record<SttProviderId, string[]> = {
     "Xenova/whisper-small",
   ],
   groq: ["whisper-large-v3-turbo", "whisper-large-v3", "distil-whisper-large-v3-en"],
+  nvidia: ["nvidia/parakeet-tdt-0.6b-v2", "nvidia/parakeet-ctc-1.1b-asr"],
   deepgram: ["nova-3", "nova-2", "nova-2-meeting"],
   fireworks: ["whisper-v3-turbo", "whisper-v3"],
   gemini: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
@@ -616,6 +708,7 @@ export interface SttProviderMeta {
 
 export const CLOUD_STT_PROVIDERS: readonly CloudSttProviderId[] = [
   "groq",
+  "nvidia",
   "deepgram",
   "fireworks",
   "gemini",
@@ -633,6 +726,18 @@ export const STT_PROVIDER_CATALOG: Record<SttProviderId, SttProviderMeta> = {
     sharedWithLlm: true,
     apiKeyUrl: "https://console.groq.com/keys",
     apiKeyUrlLabel: "console.groq.com",
+    isLocal: false,
+  },
+  nvidia: {
+    id: "nvidia",
+    label: "NVIDIA Build (Parakeet)",
+    shortLabel: "NVIDIA",
+    speedTag: "Fast · reuses NVIDIA key",
+    description: "Hosted NVIDIA Parakeet ASR via NVCF — reuses your build.nvidia.com (nvapi-) key.",
+    apiKeyProvider: "nvidia",
+    sharedWithLlm: true,
+    apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
+    apiKeyUrlLabel: "build.nvidia.com",
     isLocal: false,
   },
   deepgram: {
@@ -698,6 +803,7 @@ export const STT_PROVIDER_CATALOG: Record<SttProviderId, SttProviderMeta> = {
 export function isCloudSttProvider(value: unknown): value is CloudSttProviderId {
   return (
     value === "groq" ||
+    value === "nvidia" ||
     value === "deepgram" ||
     value === "fireworks" ||
     value === "gemini" ||
@@ -846,6 +952,17 @@ export interface TranscriptEntry {
   ts: number;
   /** false while an utterance is still being refined (partial). */
   final: boolean;
+  /** Unique audio segment identifier tying entry to capture & STT diagnostics. */
+  segmentId?: string;
+  /** Attributed semantic role ("you" | "interviewer" | "other" | "unknown"). */
+  speakerRole?: SpeakerRole;
+  attributionConfidence?: AttributionConfidence;
+  attributionReason?: string;
+  sourceChannel?: SourceChannel;
+  participantLabel?: string;
+  utteranceIntent?: UtteranceIntent;
+  isQuestion?: boolean;
+  isFiller?: boolean;
 }
 
 /** One turn in the conversation history sent to the LLM. */
@@ -933,6 +1050,12 @@ export interface SttTranscribeResult {
   text: string;
   error?: string;
   cancelled?: boolean;
+  errorCategory?: SttErrorCategory;
+  httpStatus?: number;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  latencyMs?: number;
+  providerModel?: string;
 }
 
 export interface PersistedConversationAnswer {

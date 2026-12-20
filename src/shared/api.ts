@@ -192,6 +192,28 @@ export interface EaveApi {
     cancelBenchmark: () => void;
     onUpdated: (cb: (snapshot: DiagnosticsSnapshot) => void) => () => void;
   };
+  /** System/call audio native loopback (control window only; avoids screen sharing prompt on Linux PipeWire). */
+  systemAudio: {
+    getCapabilities: () => Promise<import("./types").SystemAudioCapabilities>;
+    start: (captureId: string) => Promise<{
+      ok: boolean;
+      backend: import("./types").SystemAudioBackendKind;
+      sourceLabel: string;
+      error?: string;
+    }>;
+    stop: () => Promise<void>;
+    onChunk: (
+      cb: (ev: {
+        captureId: string;
+        samples: Float32Array;
+        sampleRate: number;
+        peakRms: number;
+      }) => void,
+    ) => () => void;
+    onEnded: (
+      cb: (ev: { captureId: string; reason: string; unexpected: boolean }) => void,
+    ) => () => void;
+  };
   overlay: {
     toggle: () => void;
     setVisible: (visible: boolean) => void;

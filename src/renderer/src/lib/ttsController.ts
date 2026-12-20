@@ -108,6 +108,8 @@ export class TtsController {
   private playSeq = 0;
 
   private activeRawText = "";
+  private lastSpokenText = "";
+  private lastEndedAt = 0;
   private activeSettings: RendererSettings | null = null;
   private activeProvider: TtsProviderId = "system";
   private activeSessionKey: string | null = null;
@@ -145,6 +147,16 @@ export class TtsController {
   getSnapshot = (): TtsPlaybackSnapshot => {
     return this.snapshot;
   };
+
+  getFeedbackState(): { active: boolean; lastSpokenText: string; lastEndedAt: number } {
+    const active =
+      this.snapshot.status === "playing" || this.snapshot.status === "loading";
+    return {
+      active,
+      lastSpokenText: this.activeRawText || this.lastSpokenText,
+      lastEndedAt: this.lastEndedAt,
+    };
+  }
 
   private setSnapshot(next: Partial<TtsPlaybackSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...next };
@@ -206,6 +218,10 @@ export class TtsController {
     this.playSeq += 1;
     this.paused = false;
     this.chunks = [];
+    if (this.activeRawText) {
+      this.lastSpokenText = this.activeRawText;
+      this.lastEndedAt = Date.now();
+    }
     this.activeRawText = "";
     this.activeSessionKey = null;
     this.cancelHardwarePlayback();
@@ -247,6 +263,9 @@ export class TtsController {
   ): Promise<void> {
     const ttsCfg: TtsSettings = { ...DEFAULT_TTS_SETTINGS, ...(settings?.tts ?? {}) };
     const clean = prepareTextForSpeech(rawMarkdown);
+    if (clean) {
+      this.lastSpokenText = clean;
+    }
     if (!clean) {
       this.setSnapshot({
         activeId: id,

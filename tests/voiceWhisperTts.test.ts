@@ -618,7 +618,7 @@ test("MainTtsService & External Consent: enforces OpenAI TTS external consent an
 });
 
 test("Cloud STT: routes Groq, Deepgram, Fireworks, Gemini, and OpenAI cleanly with secret redaction, abort, and consent checks", async () => {
-  const wav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]).buffer;
+  const wav = encodeFloat32MonoAsWav(new Float32Array(1600), 16000);
   const keys: Partial<Record<ApiKeyProvider, string>> = {
     groq: "gsk_test_secret_1234567890",
     deepgram: "dg_test_secret_1234567890",

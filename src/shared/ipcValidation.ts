@@ -1,4 +1,4 @@
-import type { OverlaySyncPayload } from "./ipc";
+import type { OverlaySyncPayload, OverlayTranscriptPreviewItem } from "./ipc";
 import {
   isLoopbackHostname,
   NVIDIA_NIM_DEFAULT_BASE_URL,
@@ -11,12 +11,14 @@ import {
   isValidSttProvider,
   migrateV1SnapshotToThread,
   type AnswerDraft,
+  type AttributionConfidence,
   type BenchmarkRequest,
   CommunicationStylePreference,
   type ConversationMessage,
   ConversationRole,
   type ConversationThread,
   InputSource,
+  type InterviewConversationState,
   LlmConversation,
   LlmMessage,
   LlmProviderId,
@@ -31,7 +33,9 @@ import {
   SessionContext,
   SessionLifecycleState,
   SettingsPatch,
+  type SpeakerRole,
   SttTranscribeRequest,
+  type SystemAudioBackendKind,
   TranscriptEntry,
 } from "./types";
 import {
@@ -1017,6 +1021,33 @@ export function validateSttRequest(input: unknown): SttTranscribeRequest | null 
   };
 }
 
+const VALID_CONVERSATION_STATES = new Set<InterviewConversationState>([
+  "idle",
+  "listening",
+  "interviewer-speaking",
+  "question-detected",
+  "waiting-for-response",
+  "user-speaking",
+  "processing-response",
+  "answer-ready",
+  "transcription-error",
+  "capture-disconnected",
+]);
+const VALID_SPEAKER_ROLES = new Set<SpeakerRole>(["you", "interviewer", "other", "unknown"]);
+const VALID_ATTRIBUTION_CONFIDENCE = new Set<AttributionConfidence>(["high", "medium", "low"]);
+const VALID_SYSTEM_AUDIO_BACKENDS = new Set<SystemAudioBackendKind>([
+  "pipewire-loopback",
+  "pulseaudio-monitor",
+  "display-media",
+  "disabled",
+  "unavailable",
+]);
+
+function asNonNegBoundedInt(val: unknown, max: number): number | undefined {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) return undefined;
+  return Math.min(max, Math.round(val));
+}
+
 export function validateOverlaySyncPayload(input: unknown): OverlaySyncPayload | null {
   if (!isPlainObject(input)) return null;
   if (
@@ -1086,6 +1117,70 @@ export function validateOverlaySyncPayload(input: unknown): OverlaySyncPayload |
     sessionState = input.sessionState as SessionLifecycleState;
   }
 
+  let conversationState: InterviewConversationState | undefined;
+  if (
+    typeof input.conversationState === "string" &&
+    VALID_CONVERSATION_STATES.has(input.conversationState as InterviewConversationState)
+  ) {
+    conversationState = input.conversationState as InterviewConversationState;
+  }
+
+  let questionSpeakerLabel: string | undefined;
+  if (typeof input.questionSpeakerLabel === "string" && input.questionSpeakerLabel.trim()) {
+    questionSpeakerLabel = input.questionSpeakerLabel.trim().slice(0, 80);
+  }
+
+  let questionAttributionConfidence: AttributionConfidence | undefined;
+  if (
+    typeof input.questionAttributionConfidence === "string" &&
+    VALID_ATTRIBUTION_CONFIDENCE.has(input.questionAttributionConfidence as AttributionConfidence)
+  ) {
+    questionAttributionConfidence = input.questionAttributionConfidence as AttributionConfidence;
+  }
+
+  let systemBackend: SystemAudioBackendKind | undefined;
+  if (
+    typeof input.systemBackend === "string" &&
+    VALID_SYSTEM_AUDIO_BACKENDS.has(input.systemBackend as SystemAudioBackendKind)
+  ) {
+    systemBackend = input.systemBackend as SystemAudioBackendKind;
+  }
+
+  const queuedSegments = asNonNegBoundedInt(input.queuedSegments, 100);
+  const retryingSegments = asNonNegBoundedInt(input.retryingSegments, 100);
+  const failedSegments = asNonNegBoundedInt(input.failedSegments, 100);
+
+  let recentTranscript: OverlayTranscriptPreviewItem[] | undefined;
+  if (Array.isArray(input.recentTranscript)) {
+    recentTranscript = [];
+    for (const item of input.recentTranscript.slice(0, 6)) {
+      if (
+        !isPlainObject(item) ||
+        typeof item.id !== "string" ||
+        typeof item.role !== "string" ||
+        !VALID_SPEAKER_ROLES.has(item.role as SpeakerRole) ||
+        typeof item.label !== "string" ||
+        typeof item.text !== "string" ||
+        typeof item.ts !== "number" ||
+        !Number.isFinite(item.ts)
+      ) {
+        continue;
+      }
+      recentTranscript.push({
+        id: item.id.slice(0, 128),
+        role: item.role as SpeakerRole,
+        label: item.label.slice(0, 64),
+        text: item.text.slice(0, 600),
+        ts: item.ts,
+        ...(typeof item.isQuestion === "boolean" ? { isQuestion: item.isQuestion } : {}),
+        ...(typeof item.confidence === "string" &&
+        VALID_ATTRIBUTION_CONFIDENCE.has(item.confidence as AttributionConfidence)
+          ? { confidence: item.confidence as AttributionConfidence }
+          : {}),
+      });
+    }
+  }
+
   return {
     listening: input.listening,
     transcribing: input.transcribing,
@@ -1100,6 +1195,20 @@ export function validateOverlaySyncPayload(input: unknown): OverlaySyncPayload |
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(sessionGeneration !== undefined ? { sessionGeneration } : {}),
     ...(sessionState !== undefined ? { sessionState } : {}),
+    ...(conversationState !== undefined ? { conversationState } : {}),
+    ...(questionSpeakerLabel !== undefined ? { questionSpeakerLabel } : {}),
+    ...(questionAttributionConfidence !== undefined ? { questionAttributionConfidence } : {}),
+    ...(typeof input.userSpeaking === "boolean" ? { userSpeaking: input.userSpeaking } : {}),
+    ...(typeof input.interviewerSpeaking === "boolean"
+      ? { interviewerSpeaking: input.interviewerSpeaking }
+      : {}),
+    ...(typeof input.micActive === "boolean" ? { micActive: input.micActive } : {}),
+    ...(typeof input.systemActive === "boolean" ? { systemActive: input.systemActive } : {}),
+    ...(systemBackend !== undefined ? { systemBackend } : {}),
+    ...(queuedSegments !== undefined ? { queuedSegments } : {}),
+    ...(retryingSegments !== undefined ? { retryingSegments } : {}),
+    ...(failedSegments !== undefined ? { failedSegments } : {}),
+    ...(recentTranscript !== undefined ? { recentTranscript } : {}),
   };
 }
 

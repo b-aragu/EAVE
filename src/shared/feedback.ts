@@ -5,6 +5,7 @@ import {
   type LlmErrorCategory,
   type LlmProviderId,
   type PersonaId,
+  type SttErrorCategory,
   type SttProviderId,
   type TestConnectionOutcome,
 } from "./types";
@@ -496,30 +497,93 @@ export function formatProviderError(
   };
 }
 
+export class CategorizedSttError extends Error {
+  constructor(
+    message: string,
+    public readonly category: SttErrorCategory,
+    public readonly opts: {
+      httpStatus?: number;
+      retryable?: boolean;
+      retryAfterMs?: number;
+      latencyMs?: number;
+      providerModel?: string;
+    } = {},
+  ) {
+    super(message);
+    this.name = "CategorizedSttError";
+  }
+}
+
+export function classifySttError(
+  provider: SttProviderId,
+  err: unknown,
+  opts: { status?: number; missingKey?: boolean; category?: SttErrorCategory } = {},
+): SttErrorCategory {
+  if (opts.category) return opts.category;
+  if (err instanceof CategorizedSttError) return err.category;
+  if (opts.missingKey) return "missing-key";
+
+  const raw = sanitizeErrorText(err);
+  if (provider === "local-whisper") {
+    if (/not installed|model.*missing|install.*whisper/i.test(raw)) return "missing-key";
+    if (/corrupt|checksum|integrity|runtime|onnx/i.test(raw)) return "server";
+  }
+
+  if (opts.status === 401 || opts.status === 403 || /401|403|unauthorized|invalid.*api.?key/i.test(raw)) {
+    return "auth";
+  }
+  if (opts.status === 429 || /429|rate.?limit|quota|too many requests/i.test(raw)) {
+    return "rate-limit";
+  }
+  if (opts.status === 413 || /413|too large|payload too large|maximum.*file size/i.test(raw)) {
+    return "audio-too-large";
+  }
+  if (opts.status === 400 || opts.status === 422 || /could not process file|invalid.*audio|unsupported.*format|file is empty|audio.*too short/i.test(raw)) {
+    return "invalid-audio";
+  }
+  if (
+    (opts.status !== undefined && opts.status >= 500) ||
+    /500|502|503|504|bad gateway|service unavailable|overloaded|internal server/i.test(raw)
+  ) {
+    return "server";
+  }
+  if (/timed?\s*out|timeout|abort/i.test(raw)) {
+    return "timeout";
+  }
+  if (/ECONNREFUSED|fetch failed|ENOTFOUND|ECONNRESET|network|offline|socket/i.test(raw)) {
+    return "network";
+  }
+  return "unknown";
+}
+
 /**
- * Formats speech-to-text failures (Local Whisper, Groq, OpenAI) into plain-language guidance.
+ * Formats speech-to-text failures (Local Whisper, Groq, Deepgram, Fireworks, Gemini, OpenAI)
+ * into plain-language guidance without losing category/status across IPC boundaries.
  */
 export function formatSttError(
   provider: SttProviderId,
   err: unknown,
-  opts: { secrets?: (string | undefined)[]; status?: number; missingKey?: boolean } = {},
+  opts: {
+    secrets?: (string | undefined)[];
+    status?: number;
+    missingKey?: boolean;
+    category?: SttErrorCategory;
+    retryAfterMs?: number;
+  } = {},
 ): FormattedFeedback {
+  const errObj = err instanceof CategorizedSttError ? err : null;
+  const effectiveStatus = opts.status ?? errObj?.opts.httpStatus;
+  const effectiveRetryMs = opts.retryAfterMs ?? errObj?.opts.retryAfterMs;
   const raw = sanitizeErrorText(err, opts.secrets);
   const label = getSttProviderLabel(provider);
+  const category = classifySttError(provider, err, {
+    status: effectiveStatus,
+    missingKey: opts.missingKey,
+    category: opts.category,
+  });
 
-  if (opts.missingKey) {
-    return {
-      dedupeKey: `stt:missing-key:${provider}`,
-      tone: "warning",
-      title: `${label} API key needed`,
-      message: `No ${label} API key is saved, so live speech can't be transcribed. Add your key in Settings or switch to Local Whisper.`,
-      blocking: true,
-      action: { label: "Speech settings", kind: "open-speech-settings" },
-    };
-  }
-
-  if (provider === "local-whisper") {
-    if (/not installed|model.*missing|install.*whisper/i.test(raw)) {
+  if (opts.missingKey || category === "missing-key") {
+    if (provider === "local-whisper") {
       return {
         dedupeKey: "stt:local-whisper:missing",
         tone: "warning",
@@ -530,6 +594,28 @@ export function formatSttError(
         action: { label: "Install Whisper", kind: "open-speech-settings" },
       };
     }
+    return {
+      dedupeKey: `stt:missing-key:${provider}`,
+      tone: "warning",
+      title: `${label} API key needed`,
+      message: `No ${label} API key is saved, so live speech can't be transcribed. Add your key in Settings or switch to Local Whisper.`,
+      blocking: true,
+      action: { label: "Speech settings", kind: "open-speech-settings" },
+    };
+  }
+
+  if (category === "consent-blocked") {
+    return {
+      dedupeKey: `stt:consent:${provider}`,
+      tone: "warning",
+      title: `${label} upload paused by privacy setting`,
+      message: `External AI speech processing is disabled for this session. Enable external AI processing or switch to offline Local Whisper.`,
+      blocking: true,
+      action: { label: "Speech settings", kind: "open-speech-settings" },
+    };
+  }
+
+  if (provider === "local-whisper") {
     if (/corrupt|checksum|integrity/i.test(raw)) {
       return {
         dedupeKey: "stt:local-whisper:corrupt",
@@ -563,7 +649,7 @@ export function formatSttError(
     };
   }
 
-  if (opts.status === 401 || opts.status === 403 || /401|403|unauthorized|invalid.*key/i.test(raw)) {
+  if (category === "auth") {
     return {
       dedupeKey: `stt:auth:${provider}`,
       tone: "error",
@@ -574,23 +660,60 @@ export function formatSttError(
     };
   }
 
-  if (opts.status === 429 || /429|rate.?limit|quota/i.test(raw)) {
+  if (category === "rate-limit") {
+    const retrySec =
+      typeof effectiveRetryMs === "number" && effectiveRetryMs > 0
+        ? ` Retry-After ~${Math.ceil(effectiveRetryMs / 1000)}s.`
+        : "";
     return {
       dedupeKey: `stt:ratelimit:${provider}`,
       tone: "warning",
-      title: "Transcription rate limit reached",
-      message: `${label} is temporarily limiting transcription requests, so some speech may be skipped. Wait a moment or switch to Local Whisper in Settings.`,
+      title: `${label} rate limit reached`,
+      message: `${label} is temporarily limiting transcription requests (${effectiveStatus ?? 429}).${retrySec} Eave queued your audio segment and will retry automatically.`,
       blocking: false,
       action: { label: "Speech settings", kind: "open-speech-settings" },
     };
   }
 
-  if (/timed?\s*out|abort|ECONNREFUSED|fetch failed|ENOTFOUND|network/i.test(raw)) {
+  if (category === "invalid-audio") {
+    return {
+      dedupeKey: `stt:invalid-audio:${provider}`,
+      tone: "warning",
+      title: `${label} rejected audio segment`,
+      message: `${label} reported the audio segment could not be decoded or was too short (${effectiveStatus ?? 400}). Capture continues running.`,
+      blocking: false,
+      action: { label: "Audio settings", kind: "open-audio-settings" },
+    };
+  }
+
+  if (category === "audio-too-large") {
+    return {
+      dedupeKey: `stt:too-large:${provider}`,
+      tone: "warning",
+      title: "Audio segment exceeded limit",
+      message: `The captured segment was larger than ${label} accepts in one upload. Capture continues with shorter segments.`,
+      blocking: false,
+      action: { label: "Speech settings", kind: "open-speech-settings" },
+    };
+  }
+
+  if (category === "server") {
+    return {
+      dedupeKey: `stt:server:${provider}`,
+      tone: "warning",
+      title: `${label} temporarily unavailable`,
+      message: `${label} returned a server error (${effectiveStatus ?? 503}). Eave preserved the audio segment for automatic/manual retry.`,
+      blocking: false,
+      action: { label: "Speech settings", kind: "open-speech-settings" },
+    };
+  }
+
+  if (category === "timeout" || category === "network") {
     return {
       dedupeKey: `stt:network:${provider}`,
       tone: "error",
-      title: "Transcription network error",
-      message: `Eave couldn't reach ${label} to transcribe speech. Check your internet connection or switch to offline Local Whisper in Settings.`,
+      title: category === "timeout" ? `${label} transcription timed out` : "Transcription network error",
+      message: `Eave couldn't reach ${label} to finish transcribing the segment. You can retry failed segments from the session bar or switch to offline Local Whisper.`,
       blocking: false,
       action: { label: "Speech settings", kind: "open-speech-settings" },
     };
@@ -785,6 +908,38 @@ export function formatAudioFeedback(kind: AudioIssueKind): FormattedFeedback {
 /* ------------------------------------------------------ Inline Validation */
 
 /** Validates a candidate API key before saving. Returns an actionable message or null if valid. */
+const KNOWN_API_KEY_PREFIXES: Array<{
+  provider: ApiKeyProvider;
+  prefix: string;
+  label: string;
+}> = [
+  { provider: "anthropic", prefix: "sk-ant-", label: "Anthropic" },
+  { provider: "nvidia", prefix: "nvapi-", label: "NVIDIA Build" },
+  { provider: "groq", prefix: "gsk_", label: "Groq" },
+  { provider: "gemini", prefix: "AIza", label: "Google Gemini" },
+  { provider: "fireworks", prefix: "fw_", label: "Fireworks AI" },
+  { provider: "openai", prefix: "sk-", label: "OpenAI" },
+];
+
+export function getApiKeyPrefixHint(provider: ApiKeyProvider): string {
+  switch (provider) {
+    case "nvidia":
+      return "nvapi-…";
+    case "groq":
+      return "gsk_…";
+    case "gemini":
+      return "AIza…";
+    case "anthropic":
+      return "sk-ant-…";
+    case "openai":
+      return "sk-…";
+    case "fireworks":
+      return "fw_…";
+    default:
+      return "Paste API key…";
+  }
+}
+
 export function validateApiKey(provider: ApiKeyProvider, rawValue: string): string | null {
   const value = rawValue.trim();
   if (!value) {
@@ -796,6 +951,22 @@ export function validateApiKey(provider: ApiKeyProvider, rawValue: string): stri
   if (value.length < 12) {
     return "This key looks too short to be valid. Copy the full key from your provider console.";
   }
+
+  // Detect common cross-provider paste mistakes immediately with clear guidance.
+  const matchedOther = KNOWN_API_KEY_PREFIXES.find(
+    (entry) => entry.provider !== provider && value.startsWith(entry.prefix),
+  );
+  if (matchedOther && provider !== "openai-compatible") {
+    // Allow sk-ant- to trigger anthropic mismatch on openai, and prevent sk- from matching sk-ant-
+    const isOpenAiSubprefix = provider === "anthropic" && matchedOther.provider === "openai";
+    if (!isOpenAiSubprefix) {
+      const expected = KNOWN_API_KEY_PREFIXES.find((e) => e.provider === provider);
+      const expectedNote = expected ? ` ${expected.label} keys normally start with "${expected.prefix}".` : "";
+      const article = /^[aeiou]/i.test(matchedOther.label) || matchedOther.label.startsWith("NVIDIA") ? "an" : "a";
+      return `That looks like ${article} ${matchedOther.label} key ("${matchedOther.prefix}").${expectedNote} Switch provider or paste the right key.`;
+    }
+  }
+
   if (provider === "gemini" && !value.startsWith("AIza")) {
     return 'Google Gemini keys normally start with "AIza". Double-check that you copied the key from Google AI Studio.';
   }
@@ -807,6 +978,9 @@ export function validateApiKey(provider: ApiKeyProvider, rawValue: string): stri
   }
   if (provider === "groq" && !value.startsWith("gsk_")) {
     return 'Groq keys normally start with "gsk_". Check that you copied the key from Groq Console.';
+  }
+  if (provider === "nvidia" && !value.startsWith("nvapi-")) {
+    return 'NVIDIA Build keys normally start with "nvapi-". Copy the key from build.nvidia.com.';
   }
   return null;
 }

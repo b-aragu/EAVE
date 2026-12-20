@@ -682,6 +682,7 @@ export function OnboardingModal({ open, onClose }: Props): JSX.Element | null {
                     onChange={(e) => void handleSelectSttProvider(e.target.value as SttProviderId)}
                     options={[
                       ["groq", "Groq Cloud — Ultra-fast (~200 ms, free tier)"],
+                      ["nvidia", "NVIDIA Build — Parakeet ASR (reuses NVIDIA key)"],
                       ["deepgram", "Deepgram — Ultra-fast Nova-3 (~150–300 ms)"],
                       ["fireworks", "Fireworks AI — Ultra-fast Whisper (~200 ms)"],
                       ["gemini", "Google Gemini — Fast (reuses Gemini key)"],
