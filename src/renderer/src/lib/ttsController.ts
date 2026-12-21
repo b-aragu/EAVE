@@ -606,6 +606,9 @@ export class TtsController {
         }
 
         if (!synth.ok || !synth.audio) {
+          prefetchedPromise = null;
+          prefetchedIndex = -1;
+          this.cancelHardwarePlayback();
           this.setSnapshot({
             status: "error",
             error: synth.error || "Speech synthesis failed.",
@@ -642,6 +645,9 @@ export class TtsController {
         );
         if (this.playSeq !== mySeq || this.paused) return;
         if (!playedOk) {
+          prefetchedPromise = null;
+          prefetchedIndex = -1;
+          this.cancelHardwarePlayback();
           this.setSnapshot({
             status: "error",
             error: "Audio device could not play the synthesized speech.",

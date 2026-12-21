@@ -26,6 +26,7 @@ export const IPC = {
   llmListModels: "llm:list-models",
   diagnosticsGet: "diagnostics:get",
   diagnosticsClear: "diagnostics:clear",
+  diagnosticsExport: "diagnostics:export",
   diagnosticsRunBenchmark: "diagnostics:run-benchmark",
   diagnosticsCancelBenchmark: "diagnostics:cancel-benchmark",
   diagnosticsUpdated: "diagnostics:updated",
@@ -73,6 +74,7 @@ export const IPC = {
   overlaySetHideFromDock: "overlay:set-hide-from-dock",
   overlaySetVisibleOnAllWorkspaces: "overlay:set-visible-on-all-workspaces",
   overlaySetVisible: "overlay:set-visible",
+  overlayPauseAudioAndHide: "overlay:pause-audio-and-hide",
   overlayDragStart: "overlay:drag-start",
   overlayDragMove: "overlay:drag-move",
   overlayDragEnd: "overlay:drag-end",
@@ -157,7 +159,11 @@ export const IPC = {
   openExternal: "app:open-external",
 } as const;
 
-export type AppWindowEvent = "overlay-shown" | "overlay-hidden" | "control-restored";
+export type AppWindowEvent =
+  | "overlay-shown"
+  | "overlay-hidden"
+  | "control-restored"
+  | "pause-audio-and-hide";
 
 /** Payload mirrored from the control window to the stealth overlay. */
 export interface OverlayPreviousAnswer {

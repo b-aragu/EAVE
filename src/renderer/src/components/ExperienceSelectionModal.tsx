@@ -77,7 +77,6 @@ export function ExperienceSelectionModal({ open, onClose, onSelect }: Props): JS
 
   const handleFinish = (): void => {
     onSelect(selected);
-    onClose();
   };
 
   return (

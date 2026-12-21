@@ -61,6 +61,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [pendingDelete, setPendingDelete] = useState<ConversationThreadSummary | null>(null);
+  const [fullTextMatchedIds, setFullTextMatchedIds] = useState<Set<string>>(() => new Set());
+  const messageIndexRef = useRef<Map<string, string>>(new Map());
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 900px)").matches : true,
   );
@@ -82,15 +84,51 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     }
   }, [editingId]);
 
+  useEffect(() => {
+    const q = query.trim().toLowerCase();
+    if (q.length < 2) {
+      setFullTextMatchedIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        const matches = new Set<string>();
+        const candidates = threads.filter(
+          (t) => !t.title.toLowerCase().includes(q) && !t.preview.toLowerCase().includes(q),
+        );
+        for (const t of candidates) {
+          if (cancelled) return;
+          const cacheKey = `${t.id}:${t.updatedAt}`;
+          let haystack = messageIndexRef.current.get(cacheKey);
+          if (haystack === undefined) {
+            const loaded = await window.eave.conversation?.getThread?.(t.id).catch(() => null);
+            haystack = loaded
+              ? loaded.messages.map((m) => m.text).join("\n").toLowerCase()
+              : "";
+            messageIndexRef.current.set(cacheKey, haystack);
+          }
+          if (haystack.includes(q)) matches.add(t.id);
+        }
+        if (!cancelled) setFullTextMatchedIds(matches);
+      })();
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query, threads]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return threads;
     return threads.filter(
       (t) =>
         t.title.toLowerCase().includes(q) ||
-        t.preview.toLowerCase().includes(q),
+        t.preview.toLowerCase().includes(q) ||
+        fullTextMatchedIds.has(t.id),
     );
-  }, [threads, query]);
+  }, [threads, query, fullTextMatchedIds]);
 
   const grouped = useMemo(() => {
     const now = Date.now();

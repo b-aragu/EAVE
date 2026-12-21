@@ -1505,6 +1505,9 @@ export function InterviewPrepWorkspace({
                       completed.length > 0
                         ? Math.max(...completed.map((c) => c.finalReport!.overallScore))
                         : undefined;
+                    const cfgCvMissing =
+                      Boolean(cfg.selectedCvVersionId) &&
+                      !versionOptions.some((v) => v.id === cfg.selectedCvVersionId);
                     return (
                       <div
                         key={cfg.id}
@@ -1512,8 +1515,15 @@ export function InterviewPrepWorkspace({
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="min-w-0 flex-1">
-                            <div className={`${semanticClasses.type.bodyStrong} ${semanticClasses.text.primary} truncate`}>
-                              {cfg.title}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`${semanticClasses.type.bodyStrong} ${semanticClasses.text.primary} truncate`}>
+                                {cfg.title}
+                              </span>
+                              {cfgCvMissing && (
+                                <span className="inline-flex shrink-0 items-center rounded-full border border-state-warning-border bg-state-warning-soft px-2 py-0.5 font-caption2 text-state-warning">
+                                  Source CV unavailable
+                                </span>
+                              )}
                             </div>
                             <div className={`${semanticClasses.type.caption2} ${semanticClasses.text.muted}`}>
                               {cfg.durationMinutes} min · {cfg.focusAreas.length} focus area
@@ -1581,14 +1591,36 @@ export function InterviewPrepWorkspace({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {savedPreps.map((prep) => (
+                  {savedPreps.map((prep) => {
+                    const currentPrepCv = prep.sourceCvVersionId
+                      ? versionOptions.find((v) => v.id === prep.sourceCvVersionId)
+                      : undefined;
+                    const prepCvDeleted = Boolean(prep.sourceCvVersionId && !currentPrepCv);
+                    const prepCvUpdated = Boolean(
+                      currentPrepCv &&
+                        prep.sourceCvUpdatedAt &&
+                        currentPrepCv.updatedAt > prep.sourceCvUpdatedAt,
+                    );
+                    return (
                     <div
                       key={prep.id}
                       className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border ${semanticClasses.border.subtle} ${semanticClasses.bg.subtle} px-3 py-2 ${semanticClasses.type.caption1}`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className={`${semanticClasses.type.bodyStrong} ${semanticClasses.text.primary} truncate`}>
-                          {prep.title}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`${semanticClasses.type.bodyStrong} ${semanticClasses.text.primary} truncate`}>
+                            {prep.title}
+                          </span>
+                          {prepCvDeleted && (
+                            <span className="inline-flex shrink-0 items-center rounded-full border border-state-warning-border bg-state-warning-soft px-2 py-0.5 font-caption2 text-state-warning">
+                              Source CV deleted
+                            </span>
+                          )}
+                          {!prepCvDeleted && prepCvUpdated && (
+                            <span className="inline-flex shrink-0 items-center rounded-full border border-accent-border bg-accent-soft px-2 py-0.5 font-caption2 text-accent-text">
+                              CV updated since prep
+                            </span>
+                          )}
                         </div>
                         <div className={`${semanticClasses.type.caption2} ${semanticClasses.text.muted}`}>
                           {prep.sourceCvName ? `From ${prep.sourceCvName} · ` : ""}
@@ -1627,7 +1659,8 @@ export function InterviewPrepWorkspace({
                         </Button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </Card>

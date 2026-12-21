@@ -53,6 +53,7 @@ let shortcutStatuses: ShortcutRegistrationStatus[] = [];
 let pendingOverlayBounds: Rect | null = null;
 const auxWindows = new Set<BrowserWindow>();
 let onOverlayShowSyncHook: (() => void) | null = null;
+let onSenderResetHook: ((senderId: number) => void) | null = null;
 let controlCrashReloadTimestamps: number[] = [];
 let isAppQuitting = false;
 
@@ -63,6 +64,10 @@ export function markAppQuitting(): void {
 
 export function registerOverlayShowSyncHook(cb: (() => void) | null): void {
   onOverlayShowSyncHook = cb;
+}
+
+export function registerSenderResetHook(cb: ((senderId: number) => void) | null): void {
+  onSenderResetHook = cb;
 }
 
 export function trackAuxWindow(win: BrowserWindow): void {
@@ -383,7 +388,15 @@ export function createControlWindow(): BrowserWindow {
     }
   });
 
+  controlWindow.webContents.on("did-start-navigation", (_ev, _url, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace || !controlWindow || controlWindow.isDestroyed()) return;
+    onSenderResetHook?.(controlWindow.webContents.id);
+  });
+
   controlWindow.webContents.on("render-process-gone", (_ev, details) => {
+    if (controlWindow && !controlWindow.isDestroyed()) {
+      onSenderResetHook?.(controlWindow.webContents.id);
+    }
     if (details.reason === "clean-exit" || !controlWindow || controlWindow.isDestroyed()) {
       return;
     }
@@ -486,7 +499,7 @@ export function createOverlayWindow(): BrowserWindow {
     },
   });
 
-  overlayWindow.setAlwaysOnTop(true, "screen-saver");
+  applyOverlayAlwaysOnTop(settings.overlay.alwaysOnTop !== false);
   applyOverlayWorkspaceVisibility();
   // Apply content protection BEFORE the window ever becomes visible.
   reapplyOverlayProtection();
@@ -543,6 +556,9 @@ export function createOverlayWindow(): BrowserWindow {
   });
 
   overlayWindow.webContents.on("render-process-gone", (_ev, details) => {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      onSenderResetHook?.(overlayWindow.webContents.id);
+    }
     if (details.reason === "clean-exit") return;
     const wasVis = Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible());
     console.warn(`[Eave] Overlay renderer crashed (${details.reason}); resetting overlay window.`);
@@ -585,6 +601,15 @@ export function ensureOverlayWindow(): BrowserWindow {
     return createOverlayWindow();
   }
   return overlayWindow;
+}
+
+export function applyOverlayAlwaysOnTop(enabled: boolean): void {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  if (enabled) {
+    overlayWindow.setAlwaysOnTop(true, "screen-saver");
+  } else {
+    overlayWindow.setAlwaysOnTop(false);
+  }
 }
 
 export function applyClickThrough(enabled: boolean): void {
@@ -748,6 +773,15 @@ export function setOverlayVisible(visible: boolean): void {
     broadcastPrivacyStatus();
     if (wasVisible) emitWindowEvent("overlay-hidden");
   }
+}
+
+export function pauseAudioAndHideOverlay(): void {
+  if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+    overlayWindow.hide();
+    broadcastPrivacyStatus();
+    emitWindowEvent("overlay-hidden");
+  }
+  emitWindowEvent("pause-audio-and-hide");
 }
 
 export function showControlWindow(): void {

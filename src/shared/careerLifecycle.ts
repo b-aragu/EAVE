@@ -388,10 +388,23 @@ export function applyCvDeletion(
     },
   );
 
+  const nextMaterials = (career.materials ?? []).map((mat) => {
+    if (!matchesTargetId(mat.sourceCvVersionId)) return mat;
+    return {
+      ...mat,
+      sourceCvVersionId: undefined,
+      ...(options.purgeHistoricalCvSnapshots
+        ? { sourceCvSnapshot: undefined }
+        : {}),
+      updatedAt: now,
+    };
+  });
+
   return normalizeMasterProfile({
     ...career,
     updatedAt: now,
     cvDrafts: nextDrafts,
+    materials: nextMaterials,
     interviewConfigs: nextConfigs,
     interviewSessions: nextPracticeSessions,
     liveInterviewSessions: nextLiveSessions,

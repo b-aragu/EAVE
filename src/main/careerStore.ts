@@ -366,7 +366,12 @@ export function resetCareerProfile(): CareerProfileUnion {
   const fresh = createDefaultMasterProfile();
   persistCareerProfile(fresh, { skipBackup: true });
   const target = getCareerFilePath();
-  for (const recoveryPath of [`${target}.bak`, `${target}.corrupt`, `${target}.migrate-backup`]) {
+  for (const recoveryPath of [
+    `${target}.bak`,
+    `${target}.corrupt`,
+    `${target}.migrate-backup`,
+    `${target}.pre-dedup-backup`,
+  ]) {
     try {
       if (existsSync(recoveryPath)) unlinkSync(recoveryPath);
     } catch {
@@ -438,8 +443,11 @@ export function importCareerProfileJson(json: string): CareerProfileUnion {
   }
   assertCareerProfileNoSecrets(stripped);
 
-  // Migrate if needed
-  const migrated = migrateCareerProfile(stripped);
+  // Migrate and enforce data-layer deduplication on MasterProfile
+  const migratedRaw = migrateCareerProfile(stripped);
+  const migrated = isCareerMaster(migratedRaw)
+    ? deduplicateMasterProfile(migratedRaw).profile
+    : migratedRaw;
 
   // Persist and update cache
   persistCareerProfile(migrated);

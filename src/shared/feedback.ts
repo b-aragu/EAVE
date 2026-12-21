@@ -44,6 +44,7 @@ const SECRET_PATTERNS = [
   /fw_[A-Za-z0-9_-]{12,}/g,
   /nvapi-[A-Za-z0-9_-]{12,}/g,
   /(Bearer\s+)[A-Za-z0-9._-]{12,}/gi,
+  /(Token\s+)[A-Za-z0-9._-]{16,}/gi,
 ];
 
 /** Scrubs known API keys and common credential formats from messages and logs. */
@@ -141,16 +142,30 @@ export function classifyProviderError(
   if (opts.contextLength) return "context-length";
 
   const raw = sanitizeErrorText(err, opts.secrets);
+  const statusCode =
+    err && typeof err === "object"
+      ? typeof (err as { status?: unknown }).status === "number"
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown }).statusCode === "number"
+          ? (err as { statusCode: number }).statusCode
+          : undefined
+      : undefined;
+
   if (
     /isn't configured yet|No server URL is set/i.test(raw)
   ) {
     return "missing-config";
   }
-  if (opts.timedOut || /timed?\s*out|timeout|ETIMEDOUT|abort/i.test(raw)) {
+  if (opts.timedOut || /timed?\s*out|timeout|ETIMEDOUT/i.test(raw)) {
     return "timeout";
   }
+  if (/\babort(ed|error)?\b/i.test(raw)) {
+    return "cancelled";
+  }
   if (
-    /401|403|api.?key.?invalid|authentication|invalid.*api.?key|incorrect api key|permission.?denied|unauthorized/i.test(
+    statusCode === 401 ||
+    statusCode === 403 ||
+    /\b(401|403)\b|api.?key.?invalid|authentication|invalid.*api.?key|incorrect api key|permission.?denied|unauthorized/i.test(
       raw,
     )
   ) {
@@ -158,7 +173,13 @@ export function classifyProviderError(
   }
   // Check server / capacity availability before context-length or rate-limit heuristics
   // so 503 ("No capacity available for model ...") is never misclassified as context overflow.
-  if (SERVER_CAPACITY_RE.test(raw)) {
+  if (
+    statusCode === 500 ||
+    statusCode === 502 ||
+    statusCode === 503 ||
+    statusCode === 504 ||
+    SERVER_CAPACITY_RE.test(raw)
+  ) {
     return "server";
   }
   if (/max_tokens must be at least 1,\s*got\s+-[1-9]\d*/i.test(raw)) {
@@ -167,17 +188,21 @@ export function classifyProviderError(
   if (OUTPUT_LIMIT_RE.test(raw)) {
     return "output-limit";
   }
-  if (CONTEXT_LENGTH_RE.test(raw)) {
+  if (statusCode === 413 || CONTEXT_LENGTH_RE.test(raw)) {
     return "context-length";
   }
   if (
-    /404|not.?found|model.*not found|unsupported model|does not exist|model_not_found|deprecated|does not have access to function/i.test(
+    statusCode === 404 ||
+    /\b404\b|not.?found|model.*not found|unsupported model|does not exist|model_not_found|deprecated|does not have access to function/i.test(
       raw,
     )
   ) {
     return "invalid-model";
   }
-  if (/429|rate.?limit|quota|resource_exhausted|insufficient_quota|too many requests/i.test(raw)) {
+  if (
+    statusCode === 429 ||
+    /\b429\b|rate.?limit|quota|resource_exhausted|insufficient_quota|too many requests/i.test(raw)
+  ) {
     return "rate-limit";
   }
   if (/ECONNREFUSED|fetch failed|ENOTFOUND|ECONNRESET|network|offline|socket|failed to fetch/i.test(raw)) {

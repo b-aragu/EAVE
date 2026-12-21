@@ -81,11 +81,26 @@ export function writeJsonAtomicDurable(
   }
 
   if (!opts?.skipBackup && existsSync(targetFile) && shouldRefreshBackup(targetFile, opts)) {
+    tempSequence = (tempSequence + 1) % 1_000_000;
+    const bakTarget = `${targetFile}.bak`;
+    const bakTmp = `${bakTarget}.tmp.${process.pid}.${Date.now()}.${tempSequence}`;
     try {
-      copyFileSync(targetFile, `${targetFile}.bak`);
-      enforceOwnerOnlyMode(`${targetFile}.bak`);
+      copyFileSync(targetFile, bakTmp);
+      const bakFd = openSync(bakTmp, "r+");
+      try {
+        safeFsyncFd(bakFd);
+      } finally {
+        closeSync(bakFd);
+      }
+      enforceOwnerOnlyMode(bakTmp);
+      renameSync(bakTmp, bakTarget);
+      enforceOwnerOnlyMode(bakTarget);
     } catch {
-      // Best-effort backup prior to atomic swap.
+      try {
+        if (existsSync(bakTmp)) rmSync(bakTmp, { force: true });
+      } catch {
+        // Best-effort cleanup of temp backup file.
+      }
     }
   }
 

@@ -181,8 +181,13 @@ function scoreOverlap(text: string, keywords: Set<string>): number {
 function isVerifiedForLiveInterview(provenance: {
   verification: CareerVerificationState;
   includeInAiContext: boolean;
+  archived?: boolean;
 }): provenance is { verification: "user-confirmed" | "user-estimate"; includeInAiContext: boolean } {
-  return provenance.includeInAiContext && provenance.verification !== "ai-suggested";
+  return (
+    provenance.includeInAiContext &&
+    !provenance.archived &&
+    provenance.verification !== "ai-suggested"
+  );
 }
 
 function createSnapshotId(): string {
@@ -359,9 +364,32 @@ export function collectVerifiedCareerEvidence(career: CareerProfileUnion | null)
       });
     }
   } else {
+    if (
+      career.professionalSummary &&
+      career.professionalSummary.text?.trim() &&
+      career.professionalSummary.state !== "ai-draft" &&
+      !looksLikeSecretValue(career.professionalSummary.text)
+    ) {
+      facts.push({
+        id: "summary:canonical",
+        category: "summary",
+        title: "Professional Summary",
+        summary: stripSecretLines(
+          career.professionalSummary.text,
+          LIVE_INTERVIEW_LIMITS.verifiedFactSummary,
+        ),
+        verification: "user-confirmed",
+      });
+    }
     for (const sum of career.summaries) {
       if (!isVerifiedForLiveInterview(sum.provenance)) {
         if (sum.provenance.verification === "ai-suggested") excludedUnverifiedCount += 1;
+        continue;
+      }
+      if (
+        career.professionalSummary?.text?.trim() &&
+        sum.text.trim() === career.professionalSummary.text.trim()
+      ) {
         continue;
       }
       facts.push({

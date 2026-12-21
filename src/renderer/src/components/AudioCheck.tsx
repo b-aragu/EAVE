@@ -32,6 +32,8 @@ export function AudioCheck(): JSX.Element {
   const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
   const [testingMic, setTestingMic] = useState(false);
   const [testingSystem, setTestingSystem] = useState(false);
+  const [localMicLevel, setLocalMicLevel] = useState(0);
+  const [localSystemLevel, setLocalSystemLevel] = useState(0);
   const micProbeRef = useRef<AudioProbe | null>(null);
   const systemProbeRef = useRef<AudioProbe | null>(null);
 
@@ -64,6 +66,7 @@ export function AudioCheck(): JSX.Element {
     micProbeRef.current?.stop();
     micProbeRef.current = null;
     setTestingMic(false);
+    setLocalMicLevel(0);
     setMicCheck({ level: 0 });
     const current = useStore.getState().micCheck;
     if (current.status === "checking") {
@@ -91,15 +94,17 @@ export function AudioCheck(): JSX.Element {
       const { label } = await probe.start("microphone", {
         micDeviceId: settings.capture.micDeviceId || undefined,
         onLevel: (level, detected) => {
-          if (detected) feedback.resolveBannersByPrefix("audio:mic-");
-          setMicCheck({
-            level,
-            signalDetected: detected,
-            status: detected ? "ready" : "checking",
-            message: detected
-              ? `Audio signal received (${label})`
-              : `Connected to ${label} — speak now to confirm signal…`,
-          });
+          setLocalMicLevel(level);
+          const cur = useStore.getState().micCheck;
+          if (detected && !cur.signalDetected) {
+            feedback.resolveBannersByPrefix("audio:mic-");
+            setMicCheck({
+              level: 0,
+              signalDetected: true,
+              status: "ready",
+              message: `Audio signal received (${label})`,
+            });
+          }
         },
         onEnded: () => {
           setTestingMic(false);
@@ -132,6 +137,7 @@ export function AudioCheck(): JSX.Element {
     systemProbeRef.current?.stop();
     systemProbeRef.current = null;
     setTestingSystem(false);
+    setLocalSystemLevel(0);
     setSystemCheck({ level: 0 });
     const current = useStore.getState().systemCheck;
     if (current.status === "checking") {
@@ -158,15 +164,17 @@ export function AudioCheck(): JSX.Element {
     try {
       const { label } = await probe.start("system", {
         onLevel: (level, detected) => {
-          if (detected) feedback.resolveBannersByPrefix("audio:system-");
-          setSystemCheck({
-            level,
-            signalDetected: detected,
-            status: detected ? "ready" : "checking",
-            message: detected
-              ? `Call audio received (${label})`
-              : `Connected to ${label} — play audio or voice to confirm signal…`,
-          });
+          setLocalSystemLevel(level);
+          const cur = useStore.getState().systemCheck;
+          if (detected && !cur.signalDetected) {
+            feedback.resolveBannersByPrefix("audio:system-");
+            setSystemCheck({
+              level: 0,
+              signalDetected: true,
+              status: "ready",
+              message: `Call audio received (${label})`,
+            });
+          }
         },
         onEnded: () => {
           setTestingSystem(false);
@@ -287,7 +295,7 @@ export function AudioCheck(): JSX.Element {
           </label>
 
           <div className="pb-1.5">
-            <LevelMeter level={micCheck.level} active={testingMic} label="Mic level" />
+            <LevelMeter level={localMicLevel} active={testingMic} label="Mic level" />
           </div>
         </div>
 
@@ -352,7 +360,7 @@ export function AudioCheck(): JSX.Element {
               sysCaps?.sourceLabel ||
               "System call audio (requested when testing)"}
           </span>
-          <LevelMeter level={systemCheck.level} active={testingSystem} label="Call level" />
+          <LevelMeter level={localSystemLevel} active={testingSystem} label="Call level" />
         </div>
 
         <p

@@ -4115,19 +4115,21 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
       : "";
   const summary =
     masterProfSummaryText ||
-    career.summaries.find((s) => s.provenance.verification !== "ai-suggested")?.text ||
+    career.summaries.find((s) => !s.provenance.archived && s.provenance.verification !== "ai-suggested")?.text ||
     "";
   if (summary) {
     lines.push("", "## Summary", "", summary);
   }
 
-  const confirmedSkills = career.skills.filter((s) => s.provenance.verification !== "ai-suggested");
+  const confirmedSkills = career.skills.filter(
+    (s) => !s.provenance.archived && s.provenance.verification !== "ai-suggested",
+  );
   if (confirmedSkills.length > 0) {
     lines.push("", "## Skills", "", confirmedSkills.map((s) => s.name).join(" • "));
   }
 
   const confirmedExp = career.experience.filter(
-    (e) => e.provenance.verification !== "ai-suggested",
+    (e) => !e.provenance.archived && e.provenance.verification !== "ai-suggested",
   );
   if (confirmedExp.length > 0) {
     lines.push("", "## Experience");
@@ -4144,7 +4146,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
         .join(" ");
       lines.push("", header);
       if (exp.summary) lines.push(exp.summary);
-      for (const bul of exp.bullets.filter((b) => b.provenance.verification !== "ai-suggested")) {
+      for (const bul of exp.bullets.filter((b) => !b.provenance.archived && b.provenance.verification !== "ai-suggested")) {
         lines.push(`- ${bul.text}`);
       }
     }
@@ -4152,12 +4154,12 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
 
   if (isCareerProfile(career) && career.achievements.length > 0) {
     lines.push("", "## Verified Achievements");
-    for (const a of career.achievements.filter((x) => x.provenance.verification !== "ai-suggested")) {
+    for (const a of career.achievements.filter((x) => !x.provenance.archived && x.provenance.verification !== "ai-suggested")) {
       lines.push(`- ${a.title ? `**${a.title}:** ` : ""}${a.impact}${a.isEstimate ? " [Estimate]" : ""}`);
     }
   } else if (career.verifiedMetrics.length > 0) {
     const confirmedMetrics = career.verifiedMetrics.filter(
-      (m) => m.provenance.verification !== "ai-suggested",
+      (m) => !m.provenance.archived && m.provenance.verification !== "ai-suggested",
     );
     if (confirmedMetrics.length > 0) {
       lines.push("", "## Key Metrics");
@@ -4170,7 +4172,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
   }
 
   const confirmedProjects = career.projects.filter(
-    (p) => p.provenance.verification !== "ai-suggested",
+    (p) => !p.provenance.archived && p.provenance.verification !== "ai-suggested",
   );
   if (confirmedProjects.length > 0) {
     lines.push("", "## Projects");
@@ -4180,7 +4182,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
   }
 
   const confirmedEducation = career.education.filter(
-    (e) => e.provenance.verification !== "ai-suggested",
+    (e) => !e.provenance.archived && e.provenance.verification !== "ai-suggested",
   );
   if (confirmedEducation.length > 0) {
     lines.push("", "## Education");
@@ -4190,7 +4192,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
   }
 
   const confirmedCertifications = career.certifications.filter(
-    (c) => c.provenance.verification !== "ai-suggested",
+    (c) => !c.provenance.archived && c.provenance.verification !== "ai-suggested",
   );
   if (confirmedCertifications.length > 0) {
     lines.push("", "## Certifications");
@@ -4201,7 +4203,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
 
   if (isCareerProfile(career) && career.publicationsAndAwards.length > 0) {
     const confirmedPubs = career.publicationsAndAwards.filter(
-      (pub) => pub.provenance.verification !== "ai-suggested",
+      (pub) => !pub.provenance.archived && pub.provenance.verification !== "ai-suggested",
     );
     if (confirmedPubs.length > 0) {
       lines.push("", "## Publications & Awards");
@@ -4212,7 +4214,7 @@ export function composeMasterResumeMarkdown(career: CareerProfileUnion): string 
   }
 
   const confirmedLanguages = career.languages.filter(
-    (l) => typeof l === "string" || l.provenance.verification !== "ai-suggested",
+    (l) => typeof l === "string" || (!l.provenance.archived && l.provenance.verification !== "ai-suggested"),
   );
   if (confirmedLanguages.length > 0) {
     lines.push(

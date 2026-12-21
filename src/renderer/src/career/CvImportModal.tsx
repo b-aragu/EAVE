@@ -4,6 +4,7 @@ import {
   buildCareerImportPreview,
   composeMasterResumeMarkdown,
   createCareerId,
+  createDefaultMasterProfile,
   createMasterProvenance,
   createResumeVersion,
   isCareerProfile,
@@ -351,8 +352,8 @@ export function CvImportModal({
         const composedFromPreview = (() => {
           const tempProfile = shouldMergeMemory
             ? baseForReplace
-            : (applyCareerImportPreview(career, nextPreview, {
-                summaryResolution: summaryRes,
+            : (applyCareerImportPreview(createDefaultMasterProfile(), nextPreview, {
+                summaryResolution: "replace",
               }) as MasterProfile);
           const extraSectionsMd =
             nextPreview.additionalSections && nextPreview.additionalSections.length > 0
@@ -417,7 +418,13 @@ export function CvImportModal({
                 .map((s) => `## ${s.heading.trim()}\n\n${s.content.trim()}`)
                 .join("\n\n")
             : "";
-        const composed = [composeMasterResumeMarkdown(updated), extraSectionsMd]
+        const isolatedDocProfile =
+          importTarget === "new-cv"
+            ? (applyCareerImportPreview(createDefaultMasterProfile(), nextPreview, {
+                summaryResolution: "replace",
+              }) as MasterProfile)
+            : updated;
+        const composed = [composeMasterResumeMarkdown(isolatedDocProfile), extraSectionsMd]
           .filter(Boolean)
           .join("\n\n")
           .trim();

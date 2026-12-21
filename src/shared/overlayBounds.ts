@@ -23,13 +23,22 @@ export function clampWindowBounds(
 ): Rect {
   if (workAreas.length === 0) return bounds;
 
-  const width = Math.max(minWidth, Math.round(bounds.width));
-  const height = Math.max(minHeight, Math.round(bounds.height));
+  const fallbackArea = workAreas[0];
+  const safeW = Number.isFinite(bounds.width) ? bounds.width : OVERLAY_DEFAULT_WIDTH;
+  const safeH = Number.isFinite(bounds.height) ? bounds.height : OVERLAY_DEFAULT_HEIGHT;
+  const width = Math.max(minWidth, Math.round(safeW));
+  const height = Math.max(minHeight, Math.round(safeH));
+  const safeX = Number.isFinite(bounds.x)
+    ? bounds.x
+    : fallbackArea.x + Math.max(0, Math.round((fallbackArea.width - width) / 2));
+  const safeY = Number.isFinite(bounds.y)
+    ? bounds.y
+    : fallbackArea.y + Math.max(0, Math.round((fallbackArea.height - height) / 2));
 
   // Pick the display whose center is closest to the window's center.
-  const cx = bounds.x + width / 2;
-  const cy = bounds.y + height / 2;
-  let target = workAreas[0];
+  const cx = safeX + width / 2;
+  const cy = safeY + height / 2;
+  let target = fallbackArea;
   let bestDist = Infinity;
   for (const area of workAreas) {
     const ax = area.x + area.width / 2;
@@ -51,8 +60,8 @@ export function clampWindowBounds(
   const maxY = target.y + target.height - Math.min(56, clampedH);
 
   return {
-    x: Math.round(Math.max(minX, Math.min(maxX, bounds.x))),
-    y: Math.round(Math.max(minY, Math.min(maxY, bounds.y))),
+    x: Math.round(Math.max(minX, Math.min(maxX, safeX))),
+    y: Math.round(Math.max(minY, Math.min(maxY, safeY))),
     width: clampedW,
     height: clampedH,
   };

@@ -335,6 +335,13 @@ export const PROVIDER_CATALOG: Record<LlmProviderId, ProviderMetadata> = {
 const DOCUMENTED_MODEL_CONTEXT_WINDOWS: Partial<
   Record<LlmProviderId, Record<string, KnownModelContextSpec>>
 > = {
+  groq: {
+    "llama-3.3-70b-versatile": { contextWindow: 131_072, maxOutputTokens: 32_768 },
+    "llama-3.1-8b-instant": { contextWindow: 131_072, maxOutputTokens: 131_072 },
+  },
+  fireworks: {
+    "accounts/fireworks/models/llama-v3p3-70b-instruct": { contextWindow: 131_072 },
+  },
   anthropic: {
     "claude-sonnet-4-5-20250929": { contextWindow: 200_000 },
     "claude-haiku-4-5-20251001": { contextWindow: 200_000 },
@@ -351,6 +358,7 @@ const DOCUMENTED_MODEL_CONTEXT_WINDOWS: Partial<
     "gemini-2.5-pro": { contextWindow: 1_048_576, maxOutputTokens: 65_536 },
   },
   nvidia: {
+    "nvidia/nemotron-3.5-lightning-30b-a3b": { contextWindow: 131_072 },
     "moonshotai/kimi-k3.1-pro": { contextWindow: 1_048_576 },
     "qwen/qwen4-35b-a3b": { contextWindow: 1_048_576 },
   },
@@ -384,13 +392,13 @@ export function resolveProviderOutputLimitParam(
   if (cap.outputLimitParam !== "model-dependent") {
     return cap.outputLimitParam;
   }
-  return provider === "openai" && /^o[134](-|$)/i.test(model.trim())
+  return provider === "openai" && /^(o[134]|gpt-5)(-|$)/i.test(model.trim())
     ? "max_completion_tokens"
     : "max_tokens";
 }
 
 const REASONING_MODEL_ID_RE =
-  /(reasoning|reasoner|thinking|\bdeepseek-r\d|\bo[134](-|$)|nemotron-3|qwen4|kimi-k\d|glm-5|step-5|minimax-m3|inkling)/i;
+  /(reasoning|reasoner|thinking|\bdeepseek-r\d|\bo[134](-|$)|gemini-2\.5-|qwen3|gpt-oss-|nemotron-3|qwen4|kimi-k\d|glm-5|step-5|minimax-m3|inkling)/i;
 
 /**
  * Returns true when a model emits internal reasoning tokens (`reasoning_content` /

@@ -979,7 +979,7 @@ test("NVIDIA NIM reasoning token budgets, empty-answer recovery, and career full
   assert.equal(resolveLiveOutputTokenBudget("nvidia", "qwen/qwen4-35b-a3b", null, 1024), 4096);
   assert.equal(
     resolveLiveOutputTokenBudget("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", null, 1024),
-    3072,
+    4096,
   );
   assert.equal(
     resolveLiveOutputTokenBudget(
@@ -1156,7 +1156,8 @@ test("NVIDIA NIM reasoning token budgets, empty-answer recovery, and career full
   assert.match(conversationSystem, /University of Cambridge/);
 
   const lectureBlocks = selectCareerContextBlocks({ careerProfile: profile, mode: "lecture" });
-  assert.ok(lectureBlocks.some((b) => b.content.includes("Master CV")));
+  assert.ok(lectureBlocks.some((b) => b.content.includes("Ada Lovelace")));
+  assert.ok(!lectureBlocks.some((b) => b.content.includes("Active CV version (Master CV")));
 });
 
 test("NVIDIA NIM casual opener reproduction, prompt coherence, model comparison, diagnostics, and terminal Thinking cleanup", () => {

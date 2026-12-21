@@ -37,6 +37,7 @@ import {
 } from "@shared/types";
 import { getSystemAudioCapabilities } from "../lib/audio";
 import { shouldOverlaySpanAllWorkspaces } from "@shared/privacyStatus";
+import { resolveConversationPersona } from "@shared/workspace";
 import {
   type TtsStatus,
 } from "@shared/tts";
@@ -1011,6 +1012,14 @@ export function SettingsPanel({
                       Hide all windows
                     </Button>
                   </div>
+                  <ToggleRow
+                    label="Always keep floating assistant on top"
+                    description="Keeps the floating overlay above regular application windows. Turn off to let other windows cover it normally."
+                    checked={settings.overlay.alwaysOnTop !== false}
+                    onChange={(v) => {
+                      void savePatch({ overlay: { alwaysOnTop: v } });
+                    }}
+                  />
                   {platformInfo?.platform !== "linux" ? (
                     <ToggleRow
                       label="Never steal focus"
@@ -1045,6 +1054,44 @@ export function SettingsPanel({
                     <p className="font-caption1 leading-relaxed text-ink-secondary">
                       Eave keeps all data inside your user profile directory (<code className="font-mono text-[11px]">settings.json</code>, <code className="font-mono text-[11px]">career-profile.json</code>, <code className="font-mono text-[11px]">conversation-history.json</code>, <code className="font-mono text-[11px]">diagnostics.json</code>, and downloaded local speech models). Standard app uninstallation leaves user data behind unless you erase it first.
                     </p>
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line-subtle pb-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-body-strong text-ink-primary">
+                          Export safe diagnostics
+                        </div>
+                        <div className="mt-0.5 font-caption1 text-ink-secondary">
+                          Save a redacted JSON bundle with version, platform, audio backend, and provider health — no API keys, CVs, or transcripts.
+                        </div>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="export-safe-diagnostics-button"
+                        onClick={() => {
+                          void window.eave.diagnostics
+                            ?.exportSafe?.()
+                            .then((res) => {
+                              if (res?.cancelled) return;
+                              if (res?.ok) {
+                                feedback.success("Safe diagnostics exported", "diagnostics:exported");
+                              } else {
+                                feedback.error(
+                                  res?.error || "Could not export safe diagnostics.",
+                                  "diagnostics:export-failed",
+                                );
+                              }
+                            })
+                            .catch((err) => {
+                              feedback.error(
+                                sanitizeErrorText(err) || "Could not export safe diagnostics.",
+                                "diagnostics:export-failed",
+                              );
+                            });
+                        }}
+                      >
+                        <span>Export safe diagnostics</span>
+                      </Button>
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="font-body-strong text-ink-primary">
@@ -1573,7 +1620,27 @@ export function SettingsPanel({
                       >
                         <button
                           type="button"
-                          onClick={() => void savePatch({ context: { persona: id } })}
+                          onClick={() => {
+                            if (id === "interview") {
+                              void savePatch({
+                                context: { persona: "interview" },
+                                workspace: {
+                                  active: "live-interview",
+                                  lastConversationPersona: resolveConversationPersona(settings),
+                                  experienceChosen: true,
+                                },
+                              });
+                            } else {
+                              void savePatch({
+                                context: { persona: id },
+                                workspace: {
+                                  active: "conversation",
+                                  lastConversationPersona: id,
+                                  experienceChosen: true,
+                                },
+                              });
+                            }
+                          }}
                           className={`flex w-full flex-col items-start text-left rounded ${FOCUS_RING}`}
                         >
                           <div className="flex w-full items-center justify-between gap-2">
@@ -1749,6 +1816,7 @@ export function SettingsPanel({
                             ) {
                               cur.clearConversation();
                             }
+                            cur.setConversationThreads([]);
                             feedback.success(
                               "Saved general conversation history cleared",
                               "conversation:saved-cleared",

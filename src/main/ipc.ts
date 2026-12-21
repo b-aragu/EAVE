@@ -22,8 +22,10 @@ import {
 } from "@shared/liveInterviewContext";
 import { MAX_CV_FILE_BYTES } from "@shared/cvImport";
 import { IPC, type OverlaySyncPayload } from "@shared/ipc";
+import { buildSafeDiagnosticsExportBundle } from "@shared/diagnostics";
 import { CategorizedStreamError, sanitizeErrorText } from "@shared/feedback";
 import {
+  hardenExportHtmlWithCsp,
   isAllowedExternalUrl,
   isValidLlmProvider,
   sanitizeSettingsPatch,
@@ -149,6 +151,7 @@ import { dispatchOverlayDragBy } from "./overlayBoundsPersistence";
 import {
   applyClickThrough,
   applyHideFromDock,
+  applyOverlayAlwaysOnTop,
   applyOverlayWorkspaceVisibility,
   beginOverlayDrag,
   broadcastPrivacyStatus,
@@ -160,8 +163,10 @@ import {
   hideControlWindow,
   moveOverlayBy,
   moveOverlayDrag,
+  pauseAudioAndHideOverlay,
   reapplyAllProtection,
   registerOverlayShowSyncHook,
+  registerSenderResetHook,
   resetOverlayWindowBoundsToDefault,
   setMainWindowContentProtection,
   setOverlayContentProtection,
@@ -225,16 +230,76 @@ const sttCoordinator = createCloudSttCoordinator({
   runTranscribe: (req, signal) => transcribeCloud(req, signal),
 });
 
+let systemAudioOwnerId: number | null = null;
+let systemAudioDestroyedCleanup: (() => void) | null = null;
+
+function detachSystemAudioDestroyedListener(): void {
+  if (systemAudioDestroyedCleanup) {
+    systemAudioDestroyedCleanup();
+    systemAudioDestroyedCleanup = null;
+  }
+  systemAudioOwnerId = null;
+}
+
+/**
+ * Resets per-sender session generations and aborts all active streams/capture owned by a renderer
+ * after a crash-reload or top-level navigation so the fresh renderer's generation 0 requests work.
+ */
+export function resetSenderResources(senderId: number): void {
+  sttCoordinator.invalidateSender(senderId);
+  interviewCoordinator.invalidateSender(senderId);
+  for (const [reqId, entry] of [...activeLlm.entries()]) {
+    if (entry.senderId === senderId) {
+      entry.controller.abort();
+      activeLlm.delete(reqId);
+    }
+  }
+  const summaryCtrl = activeSummaries.get(senderId);
+  if (summaryCtrl) {
+    summaryCtrl.abort();
+    activeSummaries.delete(senderId);
+  }
+  const controlId = getControlWindow()?.webContents.id;
+  if (systemAudioOwnerId === senderId || (controlId !== undefined && senderId === controlId)) {
+    detachSystemAudioDestroyedListener();
+    systemAudioManager.stop("sender-reset");
+    localWhisperManager.cancelTranscribe();
+    mainTtsService.abortAll();
+    for (const [, controller] of activeCareerWorkflows.entries()) {
+      controller.abort();
+    }
+    activeCareerWorkflows.clear();
+    // Clear cached overlay payload and push an ended reset so a crashed/reloaded control window
+    // never leaves a stale answer visible in the floating overlay.
+    latestOverlayGeneration += 1;
+    lastOverlayPayload = null;
+    const overlay = getOverlayWindow();
+    if (overlay && !overlay.isDestroyed()) {
+      safeSendToWebContents(overlay.webContents, IPC.overlaySync, {
+        listening: false,
+        transcribing: false,
+        status: "Ready",
+        error: null,
+        lastQuestion: "",
+        answer: "",
+        answering: false,
+        provider: "",
+        persona: "",
+        sessionGeneration: latestOverlayGeneration,
+        sessionState: "ended",
+        conversationState: "idle",
+      } satisfies OverlaySyncPayload);
+    }
+  }
+  senderSessionGeneration.delete(senderId);
+}
+
 function ensureSenderLifecycle(sender: WebContents): void {
   knownSenders.set(sender.id, sender);
   if (!trackedSenders.has(sender.id)) {
     trackedSenders.add(sender.id);
     sender.once("destroyed", () => {
-      sttCoordinator.invalidateSender(sender.id);
-      interviewCoordinator.invalidateSender(sender.id);
-      localWhisperManager.cancelTranscribe();
-      mainTtsService.abortAll();
-      senderSessionGeneration.delete(sender.id);
+      resetSenderResources(sender.id);
       knownSenders.delete(sender.id);
       trackedSenders.delete(sender.id);
     });
@@ -278,6 +343,7 @@ const systemAudioManager = new LinuxSystemAudioManager();
 
 /** Aborts all active LLM streams, summary requests, cloud STT jobs, interview requests, native audio capture, and benchmarks cleanly (e.g., on app shutdown). */
 export function abortAllActiveLlmStreams(): void {
+  detachSystemAudioDestroyedListener();
   systemAudioManager.stop("app-shutdown");
   sttCoordinator.abortAll();
   localWhisperManager.shutdown();
@@ -299,22 +365,13 @@ export function abortAllActiveLlmStreams(): void {
   benchmarkController = null;
 }
 
-const EXPORT_HTML_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`;
-
-function hardenExportHtmlWithCsp(html: string): string {
-  if (/http-equiv=["']Content-Security-Policy["']/i.test(html)) {
-    return html;
-  }
-  if (/<head[\s>]/i.test(html)) {
-    return html.replace(/<head([\s>])/i, `<head$1${EXPORT_HTML_CSP}`);
-  }
-  return `${EXPORT_HTML_CSP}${html}`;
-}
+export { hardenExportHtmlWithCsp };
 
 export function registerIpc(): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
   registerOverlayWindowResolver(getOverlayWindow);
+  registerSenderResetHook(resetSenderResources);
   registerOverlayShowSyncHook(() => {
     const overlay = getOverlayWindow();
     if (overlay && !overlay.isDestroyed() && overlay.isVisible() && lastOverlayPayload) {
@@ -346,7 +403,7 @@ export function registerIpc(): void {
     const overlayWc = getOverlayWindow()?.webContents;
     const isOverlay = overlayWc && sender === overlayWc;
     if (isOverlay) {
-      const allowedOverlayKeys = new Set(["opacity", "clickThrough", "fontSize"]);
+      const allowedOverlayKeys = new Set(["opacity", "clickThrough", "fontSize", "alwaysOnTop"]);
       const overlayPatch = sanitized.overlay ? { ...sanitized.overlay } : ({} as Record<string, unknown>);
       for (const key of Object.keys(overlayPatch)) {
         if (!allowedOverlayKeys.has(key)) {
@@ -366,6 +423,9 @@ export function registerIpc(): void {
     }
     const saved = saveSettings(sanitized);
     if (sanitized.overlay) {
+      if (sanitized.overlay.alwaysOnTop !== undefined) {
+        applyOverlayAlwaysOnTop(sanitized.overlay.alwaysOnTop);
+      }
       applyOverlayWorkspaceVisibility();
       broadcastPrivacyStatus();
     }
@@ -402,6 +462,7 @@ export function registerIpc(): void {
     const next = resetSettings();
     resetOverlayWindowBoundsToDefault();
     applyClickThrough(next.overlay.clickThrough);
+    applyOverlayAlwaysOnTop(next.overlay.alwaysOnTop !== false);
     reapplyAllProtection();
     setOverlayFocusable(!next.overlay.neverStealFocus);
     applyHideFromDock(next.overlay.hideFromDock);
@@ -581,30 +642,42 @@ export function registerIpc(): void {
     assertTrustedSender(e, ["control"]);
     const id = typeof captureId === "string" && captureId.trim() ? captureId.trim().slice(0, 128) : "sys-loopback";
     const sender = e.sender;
+    detachSystemAudioDestroyedListener();
     const onDestroyed = (): void => {
+      detachSystemAudioDestroyedListener();
       systemAudioManager.stop("sender-destroyed");
     };
     sender.once("destroyed", onDestroyed);
-    return systemAudioManager.start({
+    systemAudioOwnerId = sender.id;
+    systemAudioDestroyedCleanup = () => {
+      if (!sender.isDestroyed()) sender.removeListener("destroyed", onDestroyed);
+    };
+    const res = systemAudioManager.start({
       captureId: id,
       onChunk: (ev) => {
         if (sender.isDestroyed()) {
+          detachSystemAudioDestroyedListener();
           systemAudioManager.stop("sender-destroyed");
           return;
         }
         safeSendToWebContents(sender, IPC.systemAudioChunk, ev);
       },
       onEnded: (ev) => {
+        detachSystemAudioDestroyedListener();
         if (!sender.isDestroyed()) {
-          sender.removeListener("destroyed", onDestroyed);
           safeSendToWebContents(sender, IPC.systemAudioEnded, ev);
         }
       },
     });
+    if (!res.ok) {
+      detachSystemAudioDestroyedListener();
+    }
+    return res;
   });
 
   ipcMain.handle(IPC.systemAudioStop, (e) => {
     assertTrustedSender(e, ["control"]);
+    detachSystemAudioDestroyedListener();
     systemAudioManager.stop("client-stop");
   });
 
@@ -735,6 +808,53 @@ export function registerIpc(): void {
   ipcMain.handle(IPC.diagnosticsClear, (e) => {
     assertTrustedSender(e, ["control"]);
     return clearDiagnosticsHistory(getSettings());
+  });
+  ipcMain.handle(IPC.diagnosticsExport, async (e) => {
+    assertTrustedSender(e, ["control"]);
+    try {
+      const settings = getSettings();
+      const snapshot = getDiagnosticsSnapshot(settings);
+      const bundle = buildSafeDiagnosticsExportBundle({
+        appVersion: app.getVersion(),
+        platform: getPlatformInfo(),
+        systemAudio: systemAudioManager.getCapabilities(),
+        snapshot,
+        activeProviders: {
+          llmProvider: settings.llm.provider,
+          llmModel: settings.llm.providerModels?.[settings.llm.provider] || settings.llm.model || "",
+          sttProvider: settings.stt.provider,
+          sttLanguage: settings.stt.language || "auto",
+          ttsProvider: settings.tts?.provider || "system",
+        },
+        knownSecrets: Object.values(settings.apiKeys ?? {}),
+      });
+      const controlWin = getControlWindow();
+      const defaultPath = `eave-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      const result = controlWin && !controlWin.isDestroyed()
+        ? await dialog.showSaveDialog(controlWin, {
+            title: "Export safe diagnostics",
+            defaultPath,
+            filters: [{ name: "JSON", extensions: ["json"] }],
+          })
+        : await dialog.showSaveDialog({
+            title: "Export safe diagnostics",
+            defaultPath,
+            filters: [{ name: "JSON", extensions: ["json"] }],
+          });
+      if (result.canceled || !result.filePath) {
+        return { ok: false, cancelled: true };
+      }
+      writeFileSync(result.filePath, JSON.stringify(bundle, null, 2), {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+      return { ok: true, filePath: result.filePath };
+    } catch (err) {
+      return {
+        ok: false,
+        error: sanitizeErrorText(err) || "Could not export diagnostics bundle.",
+      };
+    }
   });
   ipcMain.handle(IPC.diagnosticsRunBenchmark, async (e, req: unknown) => {
     assertTrustedSender(e, ["control"]);
@@ -990,6 +1110,10 @@ export function registerIpc(): void {
     if (!isTrustedSender(e, ["control", "overlay"])) return;
     const b = validateBooleanArg(visible);
     if (b !== null) setOverlayVisible(b);
+  });
+  ipcMain.on(IPC.overlayPauseAudioAndHide, (e) => {
+    if (!isTrustedSender(e, ["control", "overlay"])) return;
+    pauseAudioAndHideOverlay();
   });
   ipcMain.on(IPC.overlaySetClickThrough, (e, enabled: unknown) => {
     if (!isTrustedSender(e, ["control", "overlay"])) return;

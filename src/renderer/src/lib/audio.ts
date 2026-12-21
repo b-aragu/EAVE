@@ -609,7 +609,8 @@ export class AudioEngine {
         this.onDeviceChange = (): void => {
           if (this.stopping) return;
           for (const ch of [...this.channels]) {
-            if (this.stopping || !ch.stream) break;
+            if (this.stopping) break;
+            if (!ch.stream) continue;
             const tracks = ch.stream.getAudioTracks();
             if (tracks.length > 0 && tracks.every((t) => t.readyState === "ended")) {
               this.notifyDisconnect(ch.speaker, ch);

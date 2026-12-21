@@ -1717,7 +1717,7 @@ export function RangeSlider({
         {label}
       </label>
 
-      <div className="relative">
+      <div className="relative flex h-[20px] items-center">
         <input
           id={finalId}
           type="range"
@@ -1740,30 +1740,32 @@ export function RangeSlider({
           aria-valuetext={valueText}
           aria-orientation="horizontal"
           aria-describedby={describedBy}
-          className={`h-slider-track-h w-full cursor-pointer accent-accent appearance-none bg-transparent ${FOCUS_RING} ${
+          className={`eave-range-input relative z-10 h-[20px] w-full cursor-pointer ${
             disabled ? "opacity-40 cursor-not-allowed" : ""
           }`}
           style={{
-            // Custom track styling via CSS variables
             "--slider-track-bg": "var(--bg-subtle)",
             "--slider-track-active": "var(--accent)",
-            "--slider-thumb-size": "var(--slider-thumb-size)",
           } as React.CSSProperties}
         />
         {/* Visual track with filled portion */}
         <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
           <div
-            className="absolute left-0 top-1/2 h-slider-track-h -translate-y-1/2 rounded-full bg-bg-subtle"
+            className="absolute left-0 top-1/2 h-[4px] -translate-y-1/2 rounded-full bg-bg-subtle"
             style={{ width: "100%" }}
           />
           <div
-            className="absolute left-0 top-1/2 h-slider-track-h -translate-y-1/2 rounded-full bg-accent transition-all duration-75 ease-out"
+            className="absolute left-0 top-1/2 h-[4px] -translate-y-1/2 rounded-full bg-accent transition-all duration-75 ease-out"
             style={{ width: `${percentage}%` }}
           />
-          {/* Thumb */}
+          {/* Custom thumb (receives visible focus ring when native range input is focused) */}
           <div
-            className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-slider-thumb h-slider-thumb rounded-full bg-accent border-2 border-bg-app shadow-sm transition-transform duration-75 ease-out ${
-              isFocused || isDragging ? "scale-110" : ""
+            className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[14px] h-[14px] rounded-full bg-accent border-2 border-bg-popover shadow-sm transition-transform duration-75 ease-out ${
+              isFocused
+                ? "ring-2 ring-accent ring-offset-2 ring-offset-bg-popover scale-110"
+                : isDragging
+                  ? "scale-110"
+                  : ""
             }`}
             style={{ left: `${percentage}%` }}
           >
@@ -2196,7 +2198,7 @@ export function CommandPalette({
         break;
       case "Enter":
         e.preventDefault();
-        if (filteredItems[selectedIndex]) {
+        if (filteredItems[selectedIndex] && !filteredItems[selectedIndex].disabled) {
           onAction(filteredItems[selectedIndex]);
           onClose();
         }
@@ -2216,16 +2218,19 @@ export function CommandPalette({
 
   if (!open) return null;
 
+  const isMacPalette =
+    typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
+
   return (
     <div
       className={cn(
-        "fixed inset-0 z-[var(--z-modal)] flex items-start justify-center pt-16 px-4 pointer-events-none",
+        "fixed inset-0 z-[var(--z-modal)] flex items-start justify-center pt-16 px-4 bg-black/25",
         className,
       )}
       onClick={onClose}
     >
       <div
-        className="pointer-events-auto w-full max-w-2xl animate-popover rounded-2xl border border-line bg-bg-popover shadow-dialog overflow-hidden"
+        className="w-full max-w-2xl animate-popover rounded-2xl border border-line bg-bg-popover shadow-dialog overflow-hidden"
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
@@ -2248,7 +2253,7 @@ export function CommandPalette({
             spellCheck={false}
           />
           <kbd className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-mono font-medium text-ink-muted" aria-hidden="true">
-            ⌘K
+            {isMacPalette ? "⌘K" : "Ctrl+K"}
           </kbd>
         </div>
         <div

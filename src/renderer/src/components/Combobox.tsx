@@ -202,10 +202,13 @@ export function Combobox({
 
   const handleFocus = (): void => {
     clearBlurTimer();
-    if (!isOpen && !disabled) {
-      setIsOpen(true);
-    }
   };
+
+  useEffect(() => {
+    return () => {
+      clearBlurTimer();
+    };
+  }, []);
 
   const handleBlur = (): void => {
     clearBlurTimer();
@@ -273,13 +276,16 @@ export function Combobox({
     e.preventDefault();
     e.stopPropagation();
     clearBlurTimer();
-    onChange("");
+    if (allowCustom) {
+      onChange("");
+    }
     setFilterText("");
     setIsEditing(false);
     setHighlightedIndex(-1);
   };
 
-  const displayValue = isEditing ? filterText : value;
+  const selectedOption = options.find((opt) => opt.value === value);
+  const displayValue = isEditing ? filterText : (selectedOption?.label ?? value);
 
   return (
     <div className="relative w-full">

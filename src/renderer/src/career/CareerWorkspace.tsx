@@ -3028,6 +3028,7 @@ export function CareerWorkspace({
             <div className="rounded-lg border border-line-subtle bg-bg-subtle p-3 space-y-1 font-caption1 text-ink-secondary">
               <div>Tailored versions based on this CV: {deleteCvModal.impact.childDraftIds.length}</div>
               <div>Saved interview setups referencing this CV: {deleteCvModal.impact.linkedConfigIds.length}</div>
+              <div>Generated prep packs / materials referencing this CV: {deleteCvModal.impact.linkedMaterialIds.length}</div>
               <div>Interview Practice sessions referencing this CV: {deleteCvModal.impact.linkedPracticeSessionIds.length}</div>
               <div>Live Interview sessions referencing this CV: {deleteCvModal.impact.linkedLiveSessionIds.length}</div>
             </div>

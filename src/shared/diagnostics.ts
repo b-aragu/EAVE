@@ -1,11 +1,15 @@
+import { redactSecrets } from "./feedback";
 import type {
   BenchmarkProviderResult,
+  DiagnosticsSnapshot,
   LlmProviderId,
   ModelDiscoveryResult,
+  PlatformInfo,
   ProviderHealthRecord,
   ProviderHealthStatus,
   ProviderPerformanceSummary,
   RequestMetricRecord,
+  SystemAudioCapabilities,
   TestConnectionResult,
 } from "./types";
 
@@ -447,4 +451,114 @@ export function applyModelDiscoveryResult(
     result.status ?? (result.error ? "error" : result.live ? "live" : "fallback");
   rec.lastModelDiscoveryError = result.error ? result.error.slice(0, 240) : null;
   rec.discoveredModelCount = result.models.length;
+}
+
+export interface SafeDiagnosticsExportBundle {
+  schemaVersion: 1;
+  exportedAt: string;
+  appVersion: string;
+  platform: Pick<
+    PlatformInfo,
+    "platform" | "sessionType" | "desktopEnv" | "captureProtection" | "nativeContentProtection"
+  >;
+  systemAudio: Pick<SystemAudioCapabilities, "available" | "backend" | "requiresScreenSharePrompt">;
+  activeProviders: {
+    llmProvider: LlmProviderId;
+    llmModel: string;
+    sttProvider: string;
+    sttLanguage: string;
+    ttsProvider: string;
+  };
+  providerHealth: Array<{
+    provider: LlmProviderId;
+    configured: boolean;
+    status: ProviderHealthStatus;
+    testedModelId: string | null;
+    lastOutcome: string | null;
+    lastLatencyMs: number | null;
+    lastErrorCategory: string | null;
+    lastErrorMessage: string | null;
+  }>;
+  recentRequests: Array<{
+    kind: string;
+    provider: LlmProviderId;
+    model: string;
+    status: string;
+    totalDurationMs: number;
+    timeToFirstTokenMs: number | null;
+    errorCategory: string | null;
+    errorMessage: string | null;
+    httpStatus: number | null;
+    dispatchedAt: number;
+  }>;
+  note: string;
+}
+
+/**
+ * Builds a privacy-safe, redacted diagnostics export bundle containing only runtime
+ * metadata, capability status, and redacted request health — never API keys, CVs,
+ * transcripts, or user messages.
+ */
+export function buildSafeDiagnosticsExportBundle(input: {
+  appVersion: string;
+  platform: PlatformInfo;
+  systemAudio: SystemAudioCapabilities;
+  snapshot: DiagnosticsSnapshot;
+  activeProviders: SafeDiagnosticsExportBundle["activeProviders"];
+  knownSecrets?: (string | undefined)[];
+  nowIso?: string;
+}): SafeDiagnosticsExportBundle {
+  const secrets = input.knownSecrets ?? [];
+  const cleanText = (val: string | null | undefined, maxLen = 240): string | null =>
+    typeof val === "string" && val.trim()
+      ? redactSecrets(val, secrets).slice(0, maxLen)
+      : null;
+
+  return {
+    schemaVersion: 1,
+    exportedAt: input.nowIso ?? new Date().toISOString(),
+    appVersion: input.appVersion,
+    platform: {
+      platform: input.platform.platform,
+      sessionType: input.platform.sessionType,
+      desktopEnv: input.platform.desktopEnv,
+      captureProtection: input.platform.captureProtection,
+      nativeContentProtection: Boolean(input.platform.nativeContentProtection),
+    },
+    systemAudio: {
+      available: input.systemAudio.available,
+      backend: input.systemAudio.backend,
+      requiresScreenSharePrompt: input.systemAudio.requiresScreenSharePrompt,
+    },
+    activeProviders: {
+      llmProvider: input.activeProviders.llmProvider,
+      llmModel: redactSecrets(input.activeProviders.llmModel, secrets).slice(0, 120),
+      sttProvider: input.activeProviders.sttProvider,
+      sttLanguage: input.activeProviders.sttLanguage,
+      ttsProvider: input.activeProviders.ttsProvider,
+    },
+    providerHealth: Object.values(input.snapshot.health).map((h) => ({
+      provider: h.provider,
+      configured: h.configured,
+      status: h.status,
+      testedModelId: h.testedModelId,
+      lastOutcome: h.lastOutcome,
+      lastLatencyMs: h.lastLatencyMs,
+      lastErrorCategory: h.lastErrorCategory,
+      lastErrorMessage: cleanText(h.lastErrorMessage),
+    })),
+    recentRequests: input.snapshot.recentRequests.slice(0, 50).map((r) => ({
+      kind: r.kind,
+      provider: r.provider,
+      model: r.model,
+      status: r.status,
+      totalDurationMs: r.totalDurationMs,
+      timeToFirstTokenMs: r.timeToFirstTokenMs,
+      errorCategory: r.errorCategory,
+      errorMessage: cleanText(r.errorMessage),
+      httpStatus: r.httpStatus ?? null,
+      dispatchedAt: r.dispatchedAt,
+    })),
+    note: "Privacy-safe Eave diagnostics bundle. API keys, CV contents, Career Memory, transcripts, and chat messages are excluded.",
+  };
 }

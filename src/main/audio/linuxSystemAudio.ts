@@ -42,6 +42,8 @@ function getDefaultPulseMonitorSource(): string | null {
   }
 }
 
+const capabilityCache = new Map<NodeJS.Platform, SystemAudioCapabilities>();
+
 /**
  * Detects whether this Linux host supports native audio-only system loopback
  * via PipeWire (`pw-record -P stream.capture.sink=true`) or PulseAudio monitor (`parec`),
@@ -49,9 +51,15 @@ function getDefaultPulseMonitorSource(): string | null {
  */
 export function detectLinuxSystemAudioBackend(
   platform: NodeJS.Platform = process.platform,
+  forceRefresh = false,
 ): SystemAudioCapabilities {
+  if (!forceRefresh && capabilityCache.has(platform)) {
+    return capabilityCache.get(platform)!;
+  }
+
+  let result: SystemAudioCapabilities;
   if (platform !== "linux") {
-    return {
+    result = {
       available: false,
       backend: "display-media",
       sourceLabel: platform === "win32" ? "System loopback (OS)" : "Call audio capture",
@@ -61,10 +69,8 @@ export function detectLinuxSystemAudioBackend(
           : "Uses system display loopback capture when enabled.",
       requiresScreenSharePrompt: true,
     };
-  }
-
-  if (hasBinary("pw-record")) {
-    return {
+  } else if (hasBinary("pw-record")) {
+    result = {
       available: true,
       backend: "pipewire-loopback",
       sourceLabel: "PipeWire system output (audio only)",
@@ -72,11 +78,9 @@ export function detectLinuxSystemAudioBackend(
         "Captures speaker/call playback natively through PipeWire without requesting screen sharing or video.",
       requiresScreenSharePrompt: false,
     };
-  }
-
-  if (hasBinary("parec")) {
+  } else if (hasBinary("parec")) {
     const monitor = getDefaultPulseMonitorSource();
-    return {
+    result = {
       available: true,
       backend: "pulseaudio-monitor",
       sourceLabel: monitor ? `PulseAudio monitor (${monitor})` : "PulseAudio sink monitor",
@@ -84,16 +88,19 @@ export function detectLinuxSystemAudioBackend(
         "Captures speaker/call playback natively through PulseAudio monitor without screen sharing.",
       requiresScreenSharePrompt: false,
     };
+  } else {
+    result = {
+      available: false,
+      backend: "unavailable",
+      sourceLabel: "No native Linux loopback tool found",
+      detail:
+        "Install PipeWire audio utilities (`pw-record` / `pipewire-bin`) to capture call audio without Wayland screen-sharing prompts.",
+      requiresScreenSharePrompt: true,
+    };
   }
 
-  return {
-    available: false,
-    backend: "unavailable",
-    sourceLabel: "No native Linux loopback tool found",
-    detail:
-      "Install PipeWire audio utilities (`pw-record` / `pipewire-bin`) to capture call audio without Wayland screen-sharing prompts.",
-    requiresScreenSharePrompt: true,
-  };
+  capabilityCache.set(platform, result);
+  return result;
 }
 
 export class LinuxSystemAudioManager {
@@ -103,10 +110,11 @@ export class LinuxSystemAudioManager {
   private sourceLabel = "";
   private stopping = false;
   private trailingByte: number | null = null;
-  private sampleAccum: number[] = [];
+  private sampleAccum = new Float32Array(CHUNK_SAMPLES);
+  private sampleWritePos = 0;
 
-  getCapabilities(): SystemAudioCapabilities {
-    return detectLinuxSystemAudioBackend();
+  getCapabilities(forceRefresh = false): SystemAudioCapabilities {
+    return detectLinuxSystemAudioBackend(process.platform, forceRefresh);
   }
 
   isRunning(): boolean {
@@ -161,7 +169,7 @@ export class LinuxSystemAudioManager {
 
     this.stopping = false;
     this.trailingByte = null;
-    this.sampleAccum = [];
+    this.sampleWritePos = 0;
     this.activeCaptureId = opts.captureId;
     this.activeBackend = caps.backend;
     this.sourceLabel = caps.sourceLabel;
@@ -210,23 +218,22 @@ export class LinuxSystemAudioManager {
       const sampleCount = Math.floor(buf.length / BYTES_PER_SAMPLE);
       for (let i = 0; i < sampleCount; i++) {
         const s16 = buf.readInt16LE(i * BYTES_PER_SAMPLE);
-        this.sampleAccum.push(s16 < 0 ? s16 / 0x8000 : s16 / 0x7fff);
-      }
-
-      while (this.sampleAccum.length >= CHUNK_SAMPLES) {
-        const slice = this.sampleAccum.splice(0, CHUNK_SAMPLES);
-        const samples = Float32Array.from(slice);
-        let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) {
-          sumSq += samples[i] * samples[i];
+        this.sampleAccum[this.sampleWritePos++] = s16 < 0 ? s16 / 0x8000 : s16 / 0x7fff;
+        if (this.sampleWritePos >= CHUNK_SAMPLES) {
+          const samples = new Float32Array(this.sampleAccum);
+          this.sampleWritePos = 0;
+          let sumSq = 0;
+          for (let j = 0; j < samples.length; j++) {
+            sumSq += samples[j] * samples[j];
+          }
+          const peakRms = Math.sqrt(sumSq / samples.length);
+          opts.onChunk({
+            captureId,
+            samples,
+            sampleRate: TARGET_SAMPLE_RATE,
+            peakRms,
+          });
         }
-        const peakRms = Math.sqrt(sumSq / samples.length);
-        opts.onChunk({
-          captureId,
-          samples,
-          sampleRate: TARGET_SAMPLE_RATE,
-          peakRms,
-        });
       }
     });
 
@@ -269,21 +276,25 @@ export class LinuxSystemAudioManager {
     this.stopping = true;
     this.activeCaptureId = null;
     this.trailingByte = null;
-    this.sampleAccum = [];
+    this.sampleWritePos = 0;
     const p = this.proc;
     this.proc = null;
     if (!p) return;
     try {
       p.stdout.removeAllListeners();
       p.stderr.removeAllListeners();
+      if (p.exitCode !== null || p.signalCode !== null) return;
       p.kill("SIGTERM");
       const killTimer = setTimeout(() => {
         try {
-          if (!p.killed) p.kill("SIGKILL");
+          if (p.exitCode === null && p.signalCode === null) {
+            p.kill("SIGKILL");
+          }
         } catch {
           /* ignore */
         }
       }, 450);
+      p.once("exit", () => clearTimeout(killTimer));
       if (typeof killTimer.unref === "function") killTimer.unref();
     } catch {
       /* ignore */

@@ -188,6 +188,12 @@ export interface EaveApi {
   diagnostics: {
     get: () => Promise<DiagnosticsSnapshot>;
     clear: () => Promise<DiagnosticsSnapshot>;
+    exportSafe: () => Promise<{
+      ok: boolean;
+      cancelled?: boolean;
+      filePath?: string;
+      error?: string;
+    }>;
     runBenchmark: (req: BenchmarkRequest) => Promise<BenchmarkRunRecord>;
     cancelBenchmark: () => void;
     onUpdated: (cb: (snapshot: DiagnosticsSnapshot) => void) => () => void;
@@ -217,6 +223,7 @@ export interface EaveApi {
   overlay: {
     toggle: () => void;
     setVisible: (visible: boolean) => void;
+    pauseAudioAndHide: () => void;
     setClickThrough: (enabled: boolean) => void;
     setContentProtection: (enabled: boolean) => void;
     setFocusable: (focusable: boolean) => void;

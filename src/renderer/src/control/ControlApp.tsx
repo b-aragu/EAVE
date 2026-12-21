@@ -84,7 +84,12 @@ const SettingsPanel = lazy(() =>
 );
 
 type View = "session" | "career" | "settings";
-type SwitchBlockReason = "listening" | "answering" | "locked-interview" | "practice-interview";
+type SwitchBlockReason =
+  | "listening"
+  | "answering"
+  | "locked-interview"
+  | "practice-interview"
+  | "temporary-chat";
 
 interface PendingWorkspaceSwitch {
   target: ExperienceWorkspace;
@@ -165,6 +170,7 @@ export function ControlApp(): JSX.Element {
   const [connectionTest, setConnectionTest] = useState<ConnectionTestState>({ status: "idle" });
   const testSeqRef = useRef(0);
   const switchingWorkspaceRef = useRef(false);
+  const liveTranscriptSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!settings) return;
@@ -458,8 +464,7 @@ export function ControlApp(): JSX.Element {
         st.temporaryChat ||
         resolveActiveWorkspace(s) !== "conversation" ||
         st.activeInterviewSession ||
-        st.sessionContext.liveInterviewContext?.locked ||
-        st.answering
+        st.sessionContext.liveInterviewContext?.locked
       ) {
         if (saveTimer) {
           clearTimeout(saveTimer);
@@ -581,7 +586,21 @@ export function ControlApp(): JSX.Element {
     return window.eave.app.onWindowEvent((event) => {
       if (event === "overlay-hidden") {
         setOverlayVisible(false);
-        feedback.info("Floating overlay hidden", "window:overlay");
+        if (useStore.getState().listening) {
+          feedback.info(
+            "Floating overlay hidden — live audio capture is still active.",
+            "window:overlay",
+          );
+        } else {
+          feedback.info("Floating overlay hidden", "window:overlay");
+        }
+      } else if (event === "pause-audio-and-hide") {
+        setOverlayVisible(false);
+        window.dispatchEvent(new Event("eave:pause-live-audio"));
+        feedback.info(
+          "Listening paused and overlay hidden — your session transcript is kept.",
+          "window:overlay",
+        );
       } else if (event === "overlay-shown") {
         setOverlayVisible(true);
         feedback.info("Floating overlay shown", "window:overlay");
@@ -619,6 +638,17 @@ export function ControlApp(): JSX.Element {
           (!e.speakerRole && e.speaker === "them")
         ) {
           setLastFocus(e.text);
+        }
+        if (st().sessionContext.liveInterviewContext?.locked) {
+          if (liveTranscriptSaveTimerRef.current) {
+            clearTimeout(liveTranscriptSaveTimerRef.current);
+          }
+          liveTranscriptSaveTimerRef.current = setTimeout(() => {
+            liveTranscriptSaveTimerRef.current = null;
+            if (st().sessionContext.liveInterviewContext?.locked) {
+              void persistLiveInterviewSessionState({ status: "active" });
+            }
+          }, 1200);
         }
       },
       onRemoveTranscript: (segmentId) => st().removeTranscriptBySegmentId(segmentId),
@@ -696,6 +726,13 @@ export function ControlApp(): JSX.Element {
     });
     pipelineRef.current = pipeline;
     const onUnload = (): void => {
+      if (liveTranscriptSaveTimerRef.current) {
+        clearTimeout(liveTranscriptSaveTimerRef.current);
+        liveTranscriptSaveTimerRef.current = null;
+      }
+      if (st().sessionContext.liveInterviewContext?.locked) {
+        void persistLiveInterviewSessionState({ status: "interrupted" });
+      }
       void flushConversationSaveRef.current();
       pipeline.endSession("app-shutdown");
     };
@@ -1221,6 +1258,14 @@ export function ControlApp(): JSX.Element {
         setPendingWorkspaceSwitch({ target, reason: "locked-interview" });
         return;
       }
+      if (
+        currentWorkspace === "conversation" &&
+        st.temporaryChat &&
+        st.conversationMessages.length > 0
+      ) {
+        setPendingWorkspaceSwitch({ target, reason: "temporary-chat" });
+        return;
+      }
 
       void commitWorkspaceSwitch(target);
     },
@@ -1301,14 +1346,35 @@ export function ControlApp(): JSX.Element {
       setLastFocus(loaded.lastQuestion || "");
       const p = pipelineRef.current;
       if (!p) return;
+      const preservedSessionCtx = st.sessionContext;
       skipNextConversationSaveRef.current = true;
       useStore.getState().clearConversation();
+      if (
+        preservedSessionCtx.focus ||
+        preservedSessionCtx.instructions ||
+        preservedSessionCtx.sourceCvVersionId
+      ) {
+        useStore.getState().setSessionContext(preservedSessionCtx);
+      }
+      if (loaded.persona && loaded.persona !== resolveConversationPersona(st.settings)) {
+        const nextSettings = await window.eave.settings
+          .set({
+            context: { persona: loaded.persona },
+            workspace: {
+              active: "conversation",
+              lastConversationPersona: loaded.persona,
+              experienceChosen: true,
+            },
+          })
+          .catch(() => null);
+        if (nextSettings) setSettings(nextSettings);
+      }
       if (p.hydrateSavedConversation(loaded)) {
         useStore.getState().hydrateConversationThread(loaded, p.getSessionGeneration());
       }
       await refreshConversationThreads();
     },
-    [flushConversationSave, refreshConversationThreads],
+    [flushConversationSave, refreshConversationThreads, setSettings],
   );
 
   const handleRenameConversationThread = useCallback(
@@ -1513,6 +1579,7 @@ export function ControlApp(): JSX.Element {
       const st = useStore.getState();
       st.setSettings(freshSettings);
       st.clearConversation();
+      st.setConversationThreads([]);
       st.setActiveInterviewSession(null);
       st.setInterviewError(null);
       st.setInterviewConsentRequired(false);
@@ -2214,7 +2281,9 @@ export function ControlApp(): JSX.Element {
                 ? "Eave is currently generating an answer. Switching will stop generation, save any completed history, and switch workspaces."
                 : pendingWorkspaceSwitch.reason === "practice-interview"
                   ? "An active Practice Interview is in progress. Switching will pause and preserve your Practice Interview progress in Career Interview History before opening Live Interview."
-                  : "Your Live Interview session progress will be saved as paused in Career Interview History and cleared from the live screen before returning to Conversation."
+                  : pendingWorkspaceSwitch.reason === "temporary-chat"
+                    ? "Your current temporary chat has unsaved messages. Switching workspaces will discard them from this session."
+                    : "Your Live Interview session progress will be saved as paused in Career Interview History and cleared from the live screen before returning to Conversation."
           }
           footer={
             <>

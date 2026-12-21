@@ -100,7 +100,7 @@
   /* Text hierarchy */
   --color-text-primary: #e8eaf0;
   --color-text-secondary: #a3a8b8;
-  --color-text-muted: #7d8394;
+  --color-text-muted: #8a90a2;
   --color-text-inverse: #14102f;
   --color-text-on-accent: #14102f;
   --color-text-accent: #a99cff;
@@ -976,6 +976,43 @@ h3 {
 /* Custom range sliders & checkboxes */
 input[type="range"] {
   accent-color: var(--accent);
+}
+input[type="range"].eave-range-input {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  margin: 0;
+  padding: 0;
+  outline: none;
+}
+input[type="range"].eave-range-input::-webkit-slider-runnable-track {
+  height: 4px;
+  background: transparent;
+  border: 0;
+}
+input[type="range"].eave-range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  box-shadow: none;
+}
+input[type="range"].eave-range-input::-moz-range-track {
+  height: 4px;
+  background: transparent;
+  border: 0;
+}
+input[type="range"].eave-range-input::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  box-shadow: none;
 }
 input[type="checkbox"] {
   accent-color: var(--accent);

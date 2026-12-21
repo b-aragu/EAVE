@@ -66,6 +66,7 @@ export function OverlayApp(): JSX.Element {
   const [expandedPrevId, setExpandedPrevId] = useState<string | null>(null);
   const [overlayDetailsOpen, setOverlayDetailsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [confirmHideOpen, setConfirmHideOpen] = useState(false);
   const [isDocumentVisible, setIsDocumentVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible",
   );
@@ -87,6 +88,7 @@ export function OverlayApp(): JSX.Element {
   const dragPointerId = useRef<number | null>(null);
   const lastGenerationRef = useRef(0);
   const expectedSessionIdRef = useRef<string | null>(null);
+  const activeQuestionIdRef = useRef<string | null>(null);
 
   useApplyTheme(settings?.appearance?.theme);
 
@@ -105,14 +107,15 @@ export function OverlayApp(): JSX.Element {
         setOverlayDetailsOpen(false);
         setShowJumpLatest(false);
       }
-      if (incoming.activeQuestionId && incoming.activeQuestionId !== state.activeQuestionId) {
+      if (incoming.activeQuestionId && incoming.activeQuestionId !== activeQuestionIdRef.current) {
         setOverlayDetailsOpen(false);
       }
+      activeQuestionIdRef.current = incoming.activeQuestionId ?? null;
       setState(incoming);
     });
     window.eave.overlay.requestSync();
     return off;
-  }, [state.activeQuestionId]);
+  }, []);
 
   useEffect(() => {
     window.eave.settings.get().then(setSettings);
@@ -150,11 +153,25 @@ export function OverlayApp(): JSX.Element {
       } else if (e.key === "\\" || e.key === "|") {
         e.preventDefault();
         window.eave.overlay.setVisible(false);
+      } else if ((e.key === "c" || e.key === "C") && !e.shiftKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const isTextInput =
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable);
+        const selection = window.getSelection()?.toString();
+        if (!isTextInput && !selection && state.answer) {
+          e.preventDefault();
+          void copyTextToClipboard(state.answer).then((ok) => {
+            if (ok) feedback.success("Answer copied", "overlay:copy");
+          });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state.answering]);
+  }, [state.answering, state.answer]);
 
   // Smart-scroll while streaming: follow bottom unless the user scrolled up to read.
   useEffect(() => {
@@ -190,6 +207,23 @@ export function OverlayApp(): JSX.Element {
   const headerOpacity = Math.min(1, surfaceOpacity + 0.04);
   const fontSize = settings?.overlay.fontSize ?? 14;
   const clickThrough = Boolean(settings?.overlay.clickThrough);
+  const alwaysOnTop = settings?.overlay.alwaysOnTop !== false;
+
+  const commitAlwaysOnTop = useCallback(async (next: boolean): Promise<void> => {
+    try {
+      const updated = await window.eave.settings.set({ overlay: { alwaysOnTop: next } });
+      setSettings(updated);
+      feedback.info(
+        next ? "Overlay stays on top of normal windows" : "Overlay can go behind normal windows",
+        "overlay:always-on-top",
+      );
+    } catch (err) {
+      feedback.error(
+        sanitizeErrorText(err) || "Couldn't save always-on-top preference.",
+        "overlay:settings-error",
+      );
+    }
+  }, []);
 
   const onHeaderPointerDown = (e: PointerEvent<HTMLElement>): void => {
     if (e.button !== 0) return;
@@ -290,9 +324,23 @@ export function OverlayApp(): JSX.Element {
       },
       {
         id: "hide-overlay",
-        label: "Hide overlay",
+        label: state.listening ? "Hide overlay (keep audio running)" : "Hide overlay",
         shortcut: `${modKey}\\`,
         action: () => window.eave.overlay.setVisible(false),
+      },
+      ...(state.listening
+        ? [
+            {
+              id: "pause-and-hide-overlay",
+              label: "Pause audio & hide overlay",
+              action: () => window.eave.overlay.pauseAudioAndHide(),
+            },
+          ]
+        : []),
+      {
+        id: "toggle-always-on-top",
+        label: alwaysOnTop ? "Disable always on top" : "Enable always on top",
+        action: () => void commitAlwaysOnTop(!alwaysOnTop),
       },
       {
         id: "open-main-window",
@@ -301,7 +349,7 @@ export function OverlayApp(): JSX.Element {
       },
     ];
     return items;
-  }, [state.answering, state.answer, clickThrough, modKey, setClickThroughMode, copyText]);
+  }, [state.answering, state.answer, state.listening, clickThrough, alwaysOnTop, modKey, setClickThroughMode, commitAlwaysOnTop, copyText]);
 
   const statusMeta: { label: string; tone: StatusTone; pulse: boolean } = state.conversationState &&
     state.conversationState !== "idle"
@@ -436,8 +484,38 @@ export function OverlayApp(): JSX.Element {
                       onCommit={commitOpacity}
                       label="Surface opacity"
                       formatValue={(v) => `${Math.round(v * 100)}%`}
-                      hint="Kept at 72%–100% so answers remain readable over calls."
+                      hint="Kept at 70%–100% so answers remain readable over calls."
                     />
+                  </div>
+
+                  <div className="border-t border-line-subtle pt-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-ink-primary">
+                        Always on top
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={alwaysOnTop}
+                        aria-label="Always keep overlay on top"
+                        onClick={() => void commitAlwaysOnTop(!alwaysOnTop)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${FOCUS_RING} ${
+                          alwaysOnTop ? "bg-accent" : "bg-bg-elevated border border-line"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            alwaysOnTop ? "translate-x-[18px]" : "translate-x-[2px]"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed text-ink-muted">
+                      {state.listening
+                        ? `Audio active (${state.micActive ? "Mic" : ""}${state.micActive && state.systemActive ? " + " : ""}${state.systemActive ? "Call" : ""}).`
+                        : "Audio capture is paused."}
+                      {state.provider ? ` Responses via ${state.provider}.` : ""}
+                    </p>
                   </div>
 
                   <div className="border-t border-line-subtle pt-3">
@@ -485,7 +563,14 @@ export function OverlayApp(): JSX.Element {
               <IconButton
                 size="xs"
                 variant="ghost"
-                onClick={() => window.eave.overlay.setVisible(false)}
+                onClick={() => {
+                  if (state.listening) {
+                    setControlsOpen(false);
+                    setConfirmHideOpen((v) => !v);
+                  } else {
+                    window.eave.overlay.setVisible(false);
+                  }
+                }}
                 aria-label="Hide overlay"
               >
                 <X size={14} strokeWidth={ICON_STROKE} />
@@ -536,6 +621,46 @@ export function OverlayApp(): JSX.Element {
         </div>
 
         {/* Click-through recovery notice */}
+        {confirmHideOpen && state.listening && (
+          <div
+            data-testid="overlay-hide-confirm"
+            className="shrink-0 border-b border-state-warning-border bg-state-warning-soft px-3 py-2.5 space-y-2"
+          >
+            <p className="text-[11.5px] leading-snug text-ink-primary">
+              Audio capture is active. Pause listening too, or hide only the overlay? Your transcript stays saved.
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="primary"
+                size="xs"
+                onClick={() => {
+                  setConfirmHideOpen(false);
+                  window.eave.overlay.pauseAudioAndHide();
+                }}
+              >
+                Pause audio &amp; hide
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  setConfirmHideOpen(false);
+                  window.eave.overlay.setVisible(false);
+                }}
+              >
+                Hide only
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => setConfirmHideOpen(false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
+
         {clickThrough && (
           <div className="shrink-0 px-3 pt-2.5">
             <Notice
@@ -659,6 +784,7 @@ export function OverlayApp(): JSX.Element {
                       <div className="mt-2.5 border-t border-line-subtle pt-2">
                         <button
                           type="button"
+                          aria-expanded={overlayDetailsOpen}
                           onClick={() => setOverlayDetailsOpen((v) => !v)}
                           className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-bg-hover hover:text-ink-primary ${FOCUS_RING}`}
                         >
@@ -739,6 +865,7 @@ export function OverlayApp(): JSX.Element {
               <div className="mt-5 border-t border-line-subtle pt-3">
                 <button
                   type="button"
+                  aria-expanded={historyOpen}
                   onClick={() => setHistoryOpen((o) => !o)}
                   className={`flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-[12px] font-medium text-ink-secondary hover:bg-bg-hover hover:text-ink-primary ${FOCUS_RING}`}
                 >
@@ -764,6 +891,7 @@ export function OverlayApp(): JSX.Element {
                           <div className="flex items-start justify-between gap-2">
                             <button
                               type="button"
+                              aria-expanded={expanded}
                               onClick={() => setExpandedPrevId(expanded ? null : prev.id)}
                               className={`min-w-0 flex-1 text-left text-[12px] font-medium text-ink-primary hover:text-accent-text ${FOCUS_RING}`}
                             >

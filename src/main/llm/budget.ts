@@ -422,7 +422,12 @@ export function budgetConversation(input: ContextBudgetInput): ContextBudgetResu
 
   const essentialText = (systemEssential ?? conversation.system).trim();
   const contextBlocks: SystemContextBlock[] = (systemContextBlocks ?? [])
-    .map((b) => ({ key: b.key, content: b.content.trim(), category: b.category }))
+    .map((b) => ({
+      key: b.key,
+      content: b.content.trim(),
+      category: b.category,
+      priority: b.priority,
+    }))
     .filter((b) => b.content.length > 0);
 
   // Separate pinned trailing turns (current question, plus optional refinement pair) from reducible history

@@ -85,6 +85,7 @@ export const DEFAULT_SETTINGS: Settings = {
     autoHideMainOnListen: false,
     neverStealFocus: true,
     hideFromDock: false,
+    alwaysOnTop: true,
   },
   capture: {
     micEnabled: true,

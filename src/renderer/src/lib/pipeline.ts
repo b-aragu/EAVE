@@ -227,7 +227,7 @@ export function sanitizeTranscriptText(raw: string): string {
   return text;
 }
 
-const MAX_PIPELINE_HISTORY = 40;
+const MAX_PIPELINE_HISTORY = 200;
 const MAX_REQUEST_HISTORY_TURNS = DEFAULT_MAX_HISTORY_TURNS;
 const MAX_DRAFTS_PER_ANSWER = 8;
 const MAX_SESSION_TRANSITIONS = 20;
@@ -317,6 +317,7 @@ export class Pipeline {
   private questionSeq = 0;
   private sttCooldownUntilMs = 0;
   private sttCooldownTimer: ReturnType<typeof setTimeout> | null = null;
+  private sttRetryTimers = new Set<ReturnType<typeof setTimeout>>();
   private lastChannelStatus: AudioChannelStatus = { micActive: false, systemActive: false };
   private hasReportedChannelStatus = false;
   private lastAutoAnsweredQuestion: { fingerprint: string; questionId: string; ts: number } | null = null;
@@ -528,6 +529,10 @@ export class Pipeline {
       this.sttCooldownTimer = null;
     }
     this.sttCooldownUntilMs = 0;
+    for (const timer of this.sttRetryTimers) {
+      clearTimeout(timer);
+    }
+    this.sttRetryTimers.clear();
 
     // H3: Clear auto-answer debounce timer
     if (this.autoAnswerDebounceTimer) {
@@ -1314,7 +1319,25 @@ export class Pipeline {
           retryable: true,
         });
 
-        await new Promise((r) => setTimeout(r, backoff));
+        await new Promise<void>((resolve) => {
+          const onSleepAbort = (): void => {
+            clearTimeout(timer);
+            this.sttRetryTimers.delete(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            this.sttRetryTimers.delete(timer);
+            controller.signal.removeEventListener("abort", onSleepAbort);
+            resolve();
+          }, backoff);
+          this.sttRetryTimers.add(timer);
+          if (controller.signal.aborted) {
+            onSleepAbort();
+          } else {
+            controller.signal.addEventListener("abort", onSleepAbort, { once: true });
+          }
+        });
+        if (controller.signal.aborted) return;
         if (
           this.isGenerationActive(job.generationAtStart) &&
           (job.isManualRecovery || (this.audioActive && job.audioSeqAtStart === this.audioStartSeq))
@@ -1663,6 +1686,7 @@ export class Pipeline {
     this.history.push(turn);
     if (this.history.length > MAX_PIPELINE_HISTORY) {
       this.history = this.history.slice(-MAX_PIPELINE_HISTORY);
+      this.pruneDraftLineage();
     }
   }
 
@@ -1697,6 +1721,17 @@ export class Pipeline {
         ? { userConfirmedExternalSend: opts.userConfirmedExternalSend }
         : {}),
     });
+  }
+
+  private pruneDraftLineage(): void {
+    if (this.draftLineage.size === 0) return;
+    const validSeqs = new Set<number>();
+    for (const turn of this.history) {
+      if (typeof turn.seq === "number") validSeqs.add(turn.seq);
+    }
+    for (const key of this.draftLineage.keys()) {
+      if (!validSeqs.has(key)) this.draftLineage.delete(key);
+    }
   }
 
   private clearSessionConversationBuffers(preserveSessionContext = false): void {
@@ -1825,6 +1860,7 @@ export class Pipeline {
     this.history.push({ seq, role: "assistant", text: clean });
     if (this.history.length > MAX_PIPELINE_HISTORY) {
       this.history = this.history.slice(-MAX_PIPELINE_HISTORY);
+      this.pruneDraftLineage();
     }
   }
 
@@ -2375,6 +2411,7 @@ export class Pipeline {
 
     this.turnSeqCounter = seq;
     this.history = restoredTurns.slice(-MAX_PIPELINE_HISTORY);
+    this.pruneDraftLineage();
     this.diagnostics = {
       ...this.diagnostics,
       startedAt: ("createdAt" in snapshot ? snapshot.createdAt : snapshot.updatedAt) || Date.now(),

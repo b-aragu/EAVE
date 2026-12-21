@@ -18,6 +18,7 @@ import {
   getProviderSelectedModel,
   PROVIDER_CATALOG,
   resolveLiveOutputTokenBudget,
+  resolveProviderOutputLimitParam,
 } from "@shared/providers";
 import type {
   BenchmarkProviderResult,
@@ -88,6 +89,29 @@ const nvidiaLimiter = new SlidingWindowRateLimiter({
   maxConcurrency: 4,
 });
 
+function markRejectedNvidiaParams(
+  model: string,
+  extraBody: Record<string, unknown>,
+  err: unknown,
+): void {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const mentionsTemplate = /chat_template_kwargs|enable_thinking/i.test(msg);
+  const mentionsBudget = /reasoning_budget/i.test(msg);
+  if (mentionsTemplate && "chat_template_kwargs" in extraBody) {
+    markNvidiaModelReasoningParamUnsupported(model, "chat_template_kwargs");
+  }
+  if (mentionsBudget && "reasoning_budget" in extraBody) {
+    markNvidiaModelReasoningParamUnsupported(model, "reasoning_budget");
+  }
+  if (!mentionsTemplate && !mentionsBudget) {
+    if ("reasoning_budget" in extraBody) {
+      markNvidiaModelReasoningParamUnsupported(model, "reasoning_budget");
+    } else if ("chat_template_kwargs" in extraBody) {
+      markNvidiaModelReasoningParamUnsupported(model, "chat_template_kwargs");
+    }
+  }
+}
+
 const testCoordinator = createProviderTestCoordinator();
 
 export function getCachedModelInfo(provider: LlmProviderId, model: string) {
@@ -142,6 +166,11 @@ const defaultTestTransport = {
     }
 
     const client = new OpenAI({ apiKey, baseURL });
+    const limitParam = resolveProviderOutputLimitParam(provider, model);
+    const limitField =
+      limitParam === "max_completion_tokens"
+        ? { max_completion_tokens: 64 }
+        : { max_tokens: 8 };
     const extraBody =
       provider === "nvidia"
         ? buildNvidiaReasoningExtraBody({ model, need: "none", maxTokens: 8 }).extraBody
@@ -150,7 +179,7 @@ const defaultTestTransport = {
       client.chat.completions.create(
         {
           model,
-          max_tokens: 8,
+          ...limitField,
           messages: [{ role: "user", content: "Reply with OK." }],
           ...(extras ?? {}),
         } as OpenAI.ChatCompletionCreateParamsNonStreaming,
@@ -165,12 +194,7 @@ const defaultTestTransport = {
         Object.keys(extraBody).length > 0 &&
         isUnsupportedNvidiaReasoningParamError(err)
       ) {
-        if ("chat_template_kwargs" in extraBody) {
-          markNvidiaModelReasoningParamUnsupported(model, "chat_template_kwargs");
-        }
-        if ("reasoning_budget" in extraBody) {
-          markNvidiaModelReasoningParamUnsupported(model, "reasoning_budget");
-        }
+        markRejectedNvidiaParams(model, extraBody, err);
         await runProbe(undefined);
         return;
       }
@@ -276,6 +300,16 @@ async function streamGemini(
         outputTokens: chunk.usageMetadata.candidatesTokenCount ?? null,
       });
     }
+    const parts = chunk.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      let emittedThought = false;
+      for (const part of parts) {
+        if ((part as { thought?: boolean }).thought) {
+          emittedThought = true;
+        }
+      }
+      if (emittedThought) cb.onActivity?.();
+    }
     const delta = chunk.text;
     if (delta) cb.onDelta(delta);
   }
@@ -323,12 +357,7 @@ async function streamOpenAiCompatible(
       Object.keys(extraBody).length > 0 &&
       isUnsupportedNvidiaReasoningParamError(err)
     ) {
-      if ("chat_template_kwargs" in extraBody) {
-        markNvidiaModelReasoningParamUnsupported(model, "chat_template_kwargs");
-      }
-      if ("reasoning_budget" in extraBody) {
-        markNvidiaModelReasoningParamUnsupported(model, "reasoning_budget");
-      }
+      markRejectedNvidiaParams(model, extraBody, err);
       stream = await openStream(undefined);
     } else {
       throw err;
@@ -810,9 +839,11 @@ async function executeTimedStream(opts: {
       throw res.error;
     }
 
-    if (res.sawActivity && !receivedAny && !callerSignal.aborted) {
+    if (!receivedAny && !callerSignal.aborted) {
       throw new CategorizedStreamError(
-        `${PROVIDER_CATALOG[provider].name} spent its response budget on internal reasoning without producing a final answer. Try again or pick a faster non-reasoning model in Settings.`,
+        res.sawActivity
+          ? `${PROVIDER_CATALOG[provider].name} spent its response budget on internal reasoning without producing a final answer. Try again or pick a faster non-reasoning model in Settings.`
+          : `${PROVIDER_CATALOG[provider].name} returned an empty response. Try again or check the selected model in Settings.`,
         "empty",
       );
     }

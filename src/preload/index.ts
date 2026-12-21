@@ -100,6 +100,7 @@ const api: EaveApi = {
   diagnostics: {
     get: () => ipcRenderer.invoke(IPC.diagnosticsGet),
     clear: () => ipcRenderer.invoke(IPC.diagnosticsClear),
+    exportSafe: () => ipcRenderer.invoke(IPC.diagnosticsExport),
     runBenchmark: (req: BenchmarkRequest) => ipcRenderer.invoke(IPC.diagnosticsRunBenchmark, req),
     cancelBenchmark: () => ipcRenderer.send(IPC.diagnosticsCancelBenchmark),
     onUpdated: (cb) => subscribe<DiagnosticsSnapshot>(IPC.diagnosticsUpdated, cb),
@@ -114,6 +115,7 @@ const api: EaveApi = {
   overlay: {
     toggle: () => ipcRenderer.send(IPC.overlayToggle),
     setVisible: (visible: boolean) => ipcRenderer.send(IPC.overlaySetVisible, visible),
+    pauseAudioAndHide: () => ipcRenderer.send(IPC.overlayPauseAudioAndHide),
     setClickThrough: (enabled: boolean) => ipcRenderer.send(IPC.overlaySetClickThrough, enabled),
     setContentProtection: (enabled: boolean) =>
       ipcRenderer.send(IPC.overlaySetContentProtection, enabled),

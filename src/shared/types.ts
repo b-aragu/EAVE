@@ -311,6 +311,8 @@ export interface OverlaySettings {
   hideFromDock: boolean;
   /** Show the floating overlay across all virtual workspaces/desktops (optional override). */
   visibleOnAllWorkspaces?: boolean;
+  /** Keep the floating overlay above normal desktop windows (default true). */
+  alwaysOnTop?: boolean;
   /** Last persisted overlay window bounds (clamped to active displays on restore). */
   bounds?: {
     x: number;

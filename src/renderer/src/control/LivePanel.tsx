@@ -178,8 +178,8 @@ const LiveCaptureStatusStrip = memo(function LiveCaptureStatusStrip({
   const sessionState = useStore((s) => s.sessionState);
   const listening = useStore((s) => s.listening);
   const audioChannelStatus = useStore((s) => s.audioChannelStatus);
-  const micLevel = useStore((s) => s.micLevel);
-  const systemLevel = useStore((s) => s.systemLevel);
+  const micSpeaking = useStore((s) => s.micLevel > 0.015);
+  const systemSpeaking = useStore((s) => s.systemLevel > 0.015);
   const segmentDiagnostics = useStore((s) => s.segmentDiagnostics);
   const queueCounts = useStore((s) => s.segmentQueueCounts);
   const [diagOpen, setDiagOpen] = useState(false);
@@ -195,8 +195,8 @@ const LiveCaptureStatusStrip = memo(function LiveCaptureStatusStrip({
     systemActive,
     micEnabled,
     systemEnabled,
-    micLevel,
-    systemLevel,
+    micLevel: micSpeaking ? 0.1 : 0,
+    systemLevel: systemSpeaking ? 0.1 : 0,
     answering,
     hasAnswer,
     hasActiveQuestion,
@@ -398,13 +398,13 @@ const AudioChannelDots = memo(function AudioChannelDots({
   micEnabled: boolean;
   systemEnabled: boolean;
 }): JSX.Element | null {
-  const micLevel = useStore((s) => s.micLevel);
-  const systemLevel = useStore((s) => s.systemLevel);
+  const micActiveLevel = useStore((s) => s.micLevel > 0.014);
+  const systemActiveLevel = useStore((s) => s.systemLevel > 0.014);
 
   if (!micEnabled && !systemEnabled) return null;
 
-  const speakingMic = micEnabled && micLevel > 0.014;
-  const speakingSys = systemEnabled && systemLevel > 0.014;
+  const speakingMic = micEnabled && micActiveLevel;
+  const speakingSys = systemEnabled && systemActiveLevel;
 
   return (
     <span className="inline-flex items-center gap-2 font-caption2 text-inherit/85">

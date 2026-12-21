@@ -314,16 +314,29 @@ export function SetupPopover({
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               {aiConfig.ready ? (
-                <Button
-                  variant={readiness.aiStatus === "failed" ? "secondary" : "ghost"}
-                  size="sm"
-                  loading={readiness.aiStatus === "checking"}
-                  onClick={() => void onTestAiConnection()}
-                  className="h-7 px-2.5 font-caption1"
-                >
-                  <RefreshCw size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-                  <span>{readiness.aiStatus === "failed" ? "Retry test" : "Test connection"}</span>
-                </Button>
+                <>
+                  <Button
+                    variant={readiness.aiStatus === "failed" ? "secondary" : "ghost"}
+                    size="sm"
+                    loading={readiness.aiStatus === "checking"}
+                    onClick={() => void onTestAiConnection()}
+                    className="h-7 px-2.5 font-caption1"
+                  >
+                    <RefreshCw size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                    <span>{readiness.aiStatus === "failed" ? "Retry test" : "Test connection"}</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings("ai");
+                    }}
+                    className="h-7 px-2.5 font-caption1"
+                  >
+                    <span>AI settings</span>
+                  </Button>
+                </>
               ) : (
                 <Button
                   variant="primary"
@@ -337,17 +350,6 @@ export function SetupPopover({
                   <span>Configure AI</span>
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  onClose();
-                  onOpenSettings("ai");
-                }}
-                className="h-7 px-2.5 font-caption1"
-              >
-                <span>AI settings</span>
-              </Button>
             </div>
           </div>
         </div>

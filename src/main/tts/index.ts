@@ -625,9 +625,20 @@ export class MainTtsService {
     this.activeSystemChild = null;
     this.activeSystemReject = null;
 
-    if (child && !child.killed) {
+    if (child && child.exitCode === null && child.signalCode === null) {
       try {
         child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+            }
+          } catch {
+            // Ignore already-exited child process.
+          }
+        }, 450);
+        child.once("exit", () => clearTimeout(killTimer));
+        if (typeof killTimer.unref === "function") killTimer.unref();
       } catch {
         // Ignore already-exited child process.
       }

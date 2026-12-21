@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   appendRequestMetric,
@@ -12,8 +12,9 @@ import {
   normalizeHealthRecord,
   sanitizeRequestMetric,
 } from "@shared/diagnostics";
+import { redactSecrets } from "@shared/feedback";
 import { IPC } from "@shared/ipc";
-import { isPlainObject } from "@shared/ipcValidation";
+import { isPlainObject, stripDangerousKeys } from "@shared/ipcValidation";
 import { isLlmProviderConfigured, LLM_PROVIDER_ORDER } from "@shared/providers";
 import type {
   BenchmarkRunRecord,
@@ -57,6 +58,8 @@ function diagnosticsPath(): string {
   return join(dir, "diagnostics.json");
 }
 
+const MAX_DIAGNOSTICS_FILE_BYTES = 512 * 1024;
+
 function loadStore(): PersistedDiagnostics {
   if (storeCache) return storeCache;
   try {
@@ -65,13 +68,24 @@ function loadStore(): PersistedDiagnostics {
       storeCache = { requests: [], benchmarks: [], health: {} };
       return storeCache;
     }
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    if (statSync(file).size > MAX_DIAGNOSTICS_FILE_BYTES) {
+      storeCache = { requests: [], benchmarks: [], health: {} };
+      return storeCache;
+    }
+    const rawParsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    const parsed = stripDangerousKeys(rawParsed);
     if (!isPlainObject(parsed)) {
       storeCache = { requests: [], benchmarks: [], health: {} };
       return storeCache;
     }
     const requests = Array.isArray(parsed.requests)
-      ? (parsed.requests as RequestMetricRecord[]).slice(0, MAX_REQUEST_HISTORY).map(sanitizeRequestMetric)
+      ? (parsed.requests as RequestMetricRecord[])
+          .slice(0, MAX_REQUEST_HISTORY)
+          .map(sanitizeRequestMetric)
+          .map((r) => ({
+            ...r,
+            errorMessage: r.errorMessage ? redactSecrets(r.errorMessage) : null,
+          }))
       : [];
     const benchmarks = Array.isArray(parsed.benchmarks)
       ? (parsed.benchmarks as BenchmarkRunRecord[]).slice(0, MAX_BENCHMARK_HISTORY)

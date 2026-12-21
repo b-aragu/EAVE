@@ -26,7 +26,7 @@ const FLOW_STEPS = [
     title: "Speech recognition",
     subtitle: "Local worker / Cloud",
     detail:
-      "Each finalised speech chunk is transcribed in a sandboxed Local Whisper WebWorker or Groq / OpenAI STT.",
+      "Each finalised speech chunk is transcribed by Groq Whisper, NVIDIA Build Parakeet, Deepgram, OpenAI STT, or sandboxed Local Whisper.",
     icon: AudioLines,
   },
   {
@@ -153,13 +153,13 @@ export function HowEaveWorks(): JSX.Element {
           <ul className="mt-2 space-y-2 font-caption1 leading-relaxed text-ink-secondary">
             <li>
               <strong className="font-medium text-ink-primary">Hiding / Panic Hide</strong> only
-              conceals window surfaces (`win.hide()`) — live audio capture, transcription, and active
-              AI streams keep running silently.
+              conceals window surfaces — live audio capture, transcription, and active AI streams
+              keep running silently.
             </li>
             <li>
               <strong className="font-medium text-ink-primary">Stopping listening / cancelling AI</strong>{" "}
               is explicit: clicking Stop closes audio tracks; starting a new answer aborts prior
-              streams via main-process `AbortController`.
+              streams cleanly in the main process.
             </li>
             <li>
               <strong className="font-medium text-ink-primary">Capture exclusion</strong> requests OS
@@ -173,15 +173,15 @@ export function HowEaveWorks(): JSX.Element {
       <Notice
         tone="info"
         compact
-        title="Full engineering reference"
-        message="For the complete IPC flow, window bounds clamping, and lifecycle state diagram, see docs/architecture/overlay-architecture.md in the repository."
+        title="Privacy by design"
+        message="Audio and transcripts are only sent to external providers you explicitly configure and enable. Local Whisper and Ollama run fully on your device."
       />
 
       <div className="flex items-center gap-2 font-caption2 text-ink-muted">
         <ShieldCheck size={13} strokeWidth={ICON_STROKE} className="text-accent-text" aria-hidden="true" />
         <span>
-          API keys stay exclusively in the main process (`safeStorage` when available) and are never
-          sent to the overlay or stored in diagnostics.
+          API keys stay exclusively in the main process (encrypted via OS keychain when available)
+          and are never sent to the overlay or stored in diagnostics.
         </span>
       </div>
     </div>

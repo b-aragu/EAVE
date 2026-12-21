@@ -451,76 +451,79 @@ export function LiveInterviewSetupPanel({
   const renderCvOptionRow = (opt: LiveInterviewPrefillBundle["cvOptions"][number]): JSX.Element => {
     const checked = draft.cvSourceKind === "cv-draft" && draft.cvVersionId === opt.id;
     return (
-      <button
+      <div
         key={opt.id}
-        type="button"
-        role="radio"
-        aria-checked={checked}
-        onClick={() => handleSelectCvDraft(opt.id)}
-        className={`flex w-full items-start gap-3.5 rounded-xl border px-4 py-3 text-left transition-colors duration-150 ${FOCUS_RING} ${
+        className={`flex w-full flex-col gap-2 rounded-xl border px-4 py-3 text-left transition-colors duration-150 ${
           checked
             ? "border-accent bg-accent-tint"
             : "border-line bg-bg-surface hover:border-accent-border hover:bg-bg-hover"
         }`}
       >
-        <span
-          aria-hidden="true"
-          className={`mt-0.5 flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-colors ${
-            checked
-              ? "border-accent bg-accent text-accent-fg"
-              : "border-line-strong bg-transparent text-transparent"
-          }`}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={checked}
+          onClick={() => handleSelectCvDraft(opt.id)}
+          className={`flex w-full items-start gap-3.5 rounded-lg text-left ${FOCUS_RING}`}
         >
-          <Check size={11} strokeWidth={2.2} />
-        </span>
+          <span
+            aria-hidden="true"
+            className={`mt-0.5 flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-colors ${
+              checked
+                ? "border-accent bg-accent text-accent-fg"
+                : "border-line-strong bg-transparent text-transparent"
+            }`}
+          >
+            <Check size={11} strokeWidth={2.2} />
+          </span>
 
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="truncate font-body-strong text-ink-primary">{opt.name}</span>
-            <span
-              className={`shrink-0 rounded-full border px-2 py-0.5 font-caption2 ${
-                !opt.usable
-                  ? "border-state-error-border bg-state-error-soft text-state-error"
-                  : opt.reviewStatus === "unreviewed" || opt.quality === "needs-review"
-                    ? "border-state-warning-border bg-state-warning-soft text-state-warning"
-                    : "border-state-success-border bg-state-success-soft text-state-success"
-              }`}
-            >
-              {!opt.usable
-                ? "Poor extraction"
-                : opt.reviewStatus === "unreviewed"
-                  ? "Unreviewed"
-                  : opt.quality === "needs-review"
-                    ? "Needs review"
-                    : "Ready"}
-            </span>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="truncate font-body-strong text-ink-primary">{opt.name}</span>
+              <span
+                className={`shrink-0 rounded-full border px-2 py-0.5 font-caption2 ${
+                  !opt.usable
+                    ? "border-state-error-border bg-state-error-soft text-state-error"
+                    : opt.reviewStatus === "unreviewed" || opt.quality === "needs-review"
+                      ? "border-state-warning-border bg-state-warning-soft text-state-warning"
+                      : "border-state-success-border bg-state-success-soft text-state-success"
+                }`}
+              >
+                {!opt.usable
+                  ? "Poor extraction"
+                  : opt.reviewStatus === "unreviewed"
+                    ? "Unreviewed"
+                    : opt.quality === "needs-review"
+                      ? "Needs review"
+                      : "Ready"}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-x-2 font-caption2 text-ink-muted">
+              <span>v{opt.versionCount}</span>
+              <span>· Updated {formatShortDate(opt.updatedAt)}</span>
+              {(opt.company || opt.targetRole) && (
+                <span>· {[opt.targetRole, opt.company].filter(Boolean).join(" @ ")}</span>
+              )}
+              {opt.sourceDocumentName && <span>· {opt.sourceDocumentName}</span>}
+            </div>
           </div>
-          <div className="flex flex-wrap gap-x-2 font-caption2 text-ink-muted">
-            <span>v{opt.versionCount}</span>
-            <span>· Updated {formatShortDate(opt.updatedAt)}</span>
-            {(opt.company || opt.targetRole) && (
-              <span>· {[opt.targetRole, opt.company].filter(Boolean).join(" @ ")}</span>
-            )}
-            {opt.sourceDocumentName && <span>· {opt.sourceDocumentName}</span>}
-          </div>
-          {checked && !opt.usable && (
-            <Notice
-              tone="error"
-              compact
-              className="mt-2"
-              message={
-                opt.reason ||
-                "Selected CV extraction quality is poor. Review or replace it in CV Studio first."
-              }
-              action={
-                <Button variant="secondary" size="xs" onClick={onOpenCareer}>
-                  Open CV Studio
-                </Button>
-              }
-            />
-          )}
-        </div>
-      </button>
+        </button>
+        {checked && !opt.usable && (
+          <Notice
+            tone="error"
+            compact
+            message={
+              opt.reason ||
+              "Selected CV extraction quality is poor. Review or replace it in CV Studio first."
+            }
+            action={
+              <Button variant="secondary" size="xs" onClick={onOpenCareer}>
+                Open CV Studio
+              </Button>
+            }
+          />
+        )}
+      </div>
     );
   };
 
@@ -1483,27 +1486,41 @@ export function LiveInterviewSetupPanel({
                       >
                         Interview language
                       </label>
-                      <div className="min-w-0 w-full sm:min-w-[200px] sm:flex-1 sm:max-w-[300px]">
+                      <div className="min-w-0 w-full sm:min-w-[230px] sm:flex-1 sm:max-w-[320px]">
                         <Select
                           id="live-interview-language"
                           value={settings.stt.language || "auto"}
-                          options={[
-                            ["en", "English (prevents foreign-noise switching)"],
-                            ["auto", "Auto-detect language"],
-                            ["es", "Spanish (es)"],
-                            ["fr", "French (fr)"],
-                            ["de", "German (de)"],
-                            ["pt", "Portuguese (pt)"],
-                            ["sw", "Swahili (sw)"],
-                            ["hi", "Hindi (hi)"],
-                            ["ar", "Arabic (ar)"],
-                          ]}
+                          options={(() => {
+                            const builtIn: Array<[string, string]> = [
+                              ["en", "English (recommended)"],
+                              ["auto", "Auto-detect language"],
+                              ["es", "Spanish (es)"],
+                              ["fr", "French (fr)"],
+                              ["de", "German (de)"],
+                              ["pt", "Portuguese (pt)"],
+                              ["sw", "Swahili (sw)"],
+                              ["hi", "Hindi (hi)"],
+                              ["ar", "Arabic (ar)"],
+                            ];
+                            const curLang = (settings.stt.language || "").trim();
+                            if (curLang && !builtIn.some(([code]) => code === curLang)) {
+                              return [...builtIn, [curLang, `Custom (${curLang})`] as [string, string]];
+                            }
+                            return builtIn;
+                          })()}
                           onChange={(e) => {
                             const language = e.target.value;
                             void window.eave.settings
                               .set({ stt: { language } })
                               .then((next) => useStore.getState().setSettings(next))
-                              .catch(() => undefined);
+                              .catch((err) => {
+                                feedback.error(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Couldn't save interview language.",
+                                  "settings:save-failed",
+                                );
+                              });
                           }}
                         />
                       </div>

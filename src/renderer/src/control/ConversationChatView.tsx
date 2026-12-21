@@ -10,8 +10,17 @@ import {
 } from "react";
 import { isCareerProfile, proposeCareerMemorySuggestion, type CareerProfileUnion } from "@shared/career";
 import { inspectCareerContextSelection } from "@shared/careerContext";
-import { isExternalProviderDestination } from "@shared/providers";
-import type { ConversationMessage, LiveContextDeliveryStatus, SessionContext } from "@shared/types";
+import {
+  formatModelDisplayName,
+  isExternalProviderDestination,
+  PROVIDER_CATALOG,
+} from "@shared/providers";
+import type {
+  ConversationMessage,
+  ConversationPersonaId,
+  LiveContextDeliveryStatus,
+  SessionContext,
+} from "@shared/types";
 import { AnswerMarkdown } from "../components/AnswerMarkdown";
 import { EaveMark } from "../components/EaveBrand";
 import { SpeakControls } from "../components/SpeakControls";
@@ -23,6 +32,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   Edit,
   Eye,
   EyeOff,
@@ -41,12 +51,47 @@ import { truncateMarkdownSafely } from "../lib/md";
 import { isActiveRecordingPhase, type DictationPhase } from "../lib/useVoiceDictation";
 import { useStore } from "../store";
 
-const STARTER_PROMPTS = [
-  "Help me prepare a crisp 60-second introduction for an engineering role.",
-  "Break down tradeoffs between eventual consistency and strong consistency.",
-  "Review how I should explain a difficult architecture migration.",
-  "Draft a concise follow-up thank-you note after a technical screen.",
-];
+const MODE_STARTER_PROMPTS: Record<ConversationPersonaId, string[]> = {
+  meeting: [
+    "Summarize key decisions and action items from this meeting.",
+    "Draft a concise status update highlighting blockers and next steps.",
+    "Help me phrase a tactful pushback on an unrealistic timeline.",
+    "What clarifying questions should I ask before we commit?",
+  ],
+  sales: [
+    "Draft a sharp response to 'your price is higher than competitors.'",
+    "Suggest 4 discovery questions to uncover budget and decision criteria.",
+    "Write a concise follow-up email after a product demo.",
+    "Turn this feature list into 3 clear business outcomes.",
+  ],
+  coding: [
+    "Break down tradeoffs between eventual consistency and strong consistency.",
+    "Review this architecture migration for rollback risks and edge cases.",
+    "Suggest a minimal reproduction and debugging plan for a flaky test.",
+    "Explain the time/space complexity of this algorithm clearly.",
+  ],
+  lecture: [
+    "Explain this concept simply with an intuitive analogy and example.",
+    "Create 5 active-recall quiz questions with concise answers.",
+    "Summarize the core takeaways into structured study notes.",
+    "Compare these two approaches in a compact table.",
+  ],
+  custom: [
+    "Help me think through a decision with pros, cons, and risks.",
+    "Tighten this draft into a clearer, more direct version.",
+    "Give me a structured step-by-step plan for this task.",
+    "Critique my reasoning and point out blind spots.",
+  ],
+};
+
+function formatThreadAsMarkdown(title: string, messages: ConversationMessage[]): string {
+  const heading = `# ${title.trim() || "Eave Conversation"}`;
+  const body = messages.map((m) => {
+    const label = m.role === "user" ? "## You" : `## Eave${m.providerLabel ? ` (${m.providerLabel})` : ""}`;
+    return `${label}\n\n${m.text.trim()}`;
+  });
+  return [heading, ...body].join("\n\n---\n\n") + "\n";
+}
 
 const LONG_RESPONSE_COLLAPSE_CHARS = 2600;
 
@@ -80,7 +125,7 @@ interface Props {
   onShorterAnswer: (text: string, opts?: AnswerOptions) => void;
   onEditAndResend: (userMsgIndex: number, editedText: string) => void;
   onConsentRetry: () => void;
-  onOpenSettings: (section?: "ai" | "tts" | "speech") => void;
+  onOpenSettings: (section?: "ai" | "tts" | "speech" | "modes") => void;
   onOpenCareer?: () => void;
   onSwitchToLiveInterview: () => void;
   onStartQuickPractice: () => void;
@@ -121,6 +166,7 @@ export function ConversationChatView({
   onStartQuickPractice,
   sessionContext,
   onClearSessionContext,
+  lastContextStatus,
   onCareerProfileUpdated,
 }: Props): JSX.Element {
   const activeThreadId = useStore((s) => s.activeThreadId);
@@ -149,6 +195,7 @@ export function ConversationChatView({
   const [editingMsgIndex, setEditingMsgIndex] = useState<number | null>(null);
   const [editingMsgText, setEditingMsgText] = useState("");
   const [expandedLongIds, setExpandedLongIds] = useState<Record<string, boolean>>({});
+  const [selectedDraftByMsgId, setSelectedDraftByMsgId] = useState<Record<string, number>>({});
   const [contextOpen, setContextOpen] = useState(false);
   const [careerProfile, setCareerProfile] = useState<CareerProfileUnion | null>(null);
   const proposingRef = useRef(false);
@@ -267,6 +314,61 @@ export function ConversationChatView({
 
   const isEmpty = messages.length === 0 && !answering && !answer.trim() && !answerCancelled && !error;
   const hasSessionFocus = Boolean(sessionContext.focus || sessionContext.sourceCvName);
+  const hasCareerDataAttached = Boolean(
+    careerProfile &&
+      (usableCvDrafts.length > 0 ||
+        careerProfile.experience.length > 0 ||
+        careerProfile.skills.length > 0),
+  );
+  const showProposeCareerInsight = contextMode === "interview" || hasCareerDataAttached;
+  const activeModeKey: ConversationPersonaId =
+    contextMode === "sales" ||
+    contextMode === "coding" ||
+    contextMode === "lecture" ||
+    contextMode === "custom"
+      ? contextMode
+      : "meeting";
+  const starterPrompts = MODE_STARTER_PROMPTS[activeModeKey];
+  const configuredModelMeta = (() => {
+    const provider = settings?.llm.provider;
+    if (!provider) return null;
+    const rawModel =
+      settings?.llm.providerModels?.[provider] || settings?.llm.model || "";
+    const meta = PROVIDER_CATALOG[provider];
+    const displayModel = rawModel ? formatModelDisplayName(provider, rawModel) : "Default model";
+    const destination = isExternalProviderDestination(
+      provider,
+      settings?.endpoints,
+    )
+      ? "Cloud"
+      : "Local";
+    return {
+      compact: `${meta.shortName} · ${displayModel}`,
+      modelOnly: displayModel,
+      tooltip: `${meta.name} (${destination}) · ${rawModel || displayModel} — click to change`,
+    };
+  })();
+
+  const handleExportMarkdown = (): void => {
+    if (messages.length === 0) return;
+    const title = temporaryChat ? "Temporary chat" : activeThreadTitle || "Eave Conversation";
+    const md = formatThreadAsMarkdown(title, messages);
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "eave-conversation";
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    feedback.toast("Exported conversation as Markdown", { tone: "success" });
+  };
 
   // Determine active streaming response display
   const activeSelectedDraft =
@@ -324,6 +426,7 @@ export function ConversationChatView({
                 {isEditingThis ? (
                   <div className="w-full max-w-[85%] rounded-2xl border border-accent-border bg-bg-surface p-3 space-y-2">
                     <textarea
+                      autoFocus
                       aria-label="Edit message"
                       rows={3}
                       value={editingMsgText}
@@ -404,10 +507,18 @@ export function ConversationChatView({
             isLatestAssistant && activeAnswerDrafts.length > 1
               ? activeAnswerDrafts
               : msg.drafts ?? [];
-          const displayText =
-            isLatestAssistant && activeSelectedDraft && effectiveDrafts.length > 0
-              ? activeSelectedDraft.text
-              : msg.text;
+          const msgSelectedDraftIdx =
+            selectedDraftByMsgId[msg.id] ??
+            (isLatestAssistant && activeDraftIndex !== null
+              ? activeDraftIndex
+              : effectiveDrafts.length - 1);
+          const selectedDraft =
+            effectiveDrafts.length > 0
+              ? effectiveDrafts[msgSelectedDraftIdx] ?? effectiveDrafts[effectiveDrafts.length - 1]
+              : isLatestAssistant
+                ? activeSelectedDraft
+                : undefined;
+          const displayText = selectedDraft ? selectedDraft.text : msg.text;
           const isLong = displayText.length > LONG_RESPONSE_COLLAPSE_CHARS;
           const isExpanded = Boolean(expandedLongIds[msg.id]);
           const shownContent =
@@ -457,14 +568,16 @@ export function ConversationChatView({
                   </button>
                 )}
 
-                {isLatestAssistant && effectiveDrafts.length > 1 && (
+                {effectiveDrafts.length > 1 && (
                   <div className="flex flex-wrap items-center gap-1.5" aria-label="Answer draft versions">
                     <span className="font-caption2 text-ink-muted">Drafts:</span>
                     {effectiveDrafts.map((d, dIdx) => {
                       const selected =
-                        activeDraftIndex !== null
-                          ? dIdx === activeDraftIndex
-                          : dIdx === effectiveDrafts.length - 1;
+                        selectedDraftByMsgId[msg.id] !== undefined
+                          ? dIdx === selectedDraftByMsgId[msg.id]
+                          : isLatestAssistant && activeDraftIndex !== null
+                            ? dIdx === activeDraftIndex
+                            : dIdx === effectiveDrafts.length - 1;
                       const label =
                         d.action === "shorter"
                           ? "Shorter"
@@ -475,7 +588,10 @@ export function ConversationChatView({
                         <button
                           key={d.id}
                           type="button"
-                          onClick={() => setActiveDraftIndex(dIdx)}
+                          onClick={() => {
+                            setSelectedDraftByMsgId((prev) => ({ ...prev, [msg.id]: dIdx }));
+                            if (isLatestAssistant) setActiveDraftIndex(dIdx);
+                          }}
                           className={`rounded-full px-2 py-0.5 font-caption2 transition-colors ${FOCUS_RING} ${
                             selected
                               ? "bg-accent-tint font-medium text-accent-text"
@@ -545,7 +661,7 @@ export function ConversationChatView({
                         </Button>
                       </>
                     )}
-                    {prevUserMsg && (
+                    {prevUserMsg && showProposeCareerInsight && (
                       <Button
                         variant="ghost"
                         size="xs"
@@ -762,6 +878,45 @@ export function ConversationChatView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {configuredModelMeta && (
+            <Tooltip label={configuredModelMeta.tooltip}>
+              <button
+                type="button"
+                data-testid="conversation-active-model-pill"
+                aria-label={configuredModelMeta.tooltip}
+                onClick={() => onOpenSettings("ai")}
+                className={`inline-flex h-7 max-w-[140px] sm:max-w-[240px] items-center gap-1 rounded-lg border border-line-subtle bg-bg-subtle px-2 font-caption2 text-ink-secondary transition-colors hover:border-line hover:text-ink-primary ${FOCUS_RING}`}
+              >
+                <span className="truncate sm:hidden">{configuredModelMeta.modelOnly}</span>
+                <span className="hidden truncate sm:inline">{configuredModelMeta.compact}</span>
+              </button>
+            </Tooltip>
+          )}
+          {activeModeKey === "custom" && (
+            <Button
+              variant="ghost"
+              size="xs"
+              data-testid="conversation-edit-custom-prompt"
+              onClick={() => onOpenSettings("modes")}
+              title="Edit your custom system prompt"
+            >
+              <Edit size={12} />
+              <span className="hidden lg:inline">Edit prompt</span>
+            </Button>
+          )}
+          {messages.length > 0 && (
+            <Tooltip label="Export conversation as Markdown (.md)">
+              <button
+                type="button"
+                data-testid="conversation-export-md"
+                aria-label="Export conversation as Markdown"
+                onClick={handleExportMarkdown}
+                className={`grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-line-subtle bg-bg-subtle text-ink-secondary transition-colors hover:border-line hover:text-ink-primary ${FOCUS_RING}`}
+              >
+                <Download size={13} aria-hidden="true" />
+              </button>
+            </Tooltip>
+          )}
           {!sidebarOpen && (
             <Button variant="ghost" size="xs" disabled={answering} onClick={onNewChat}>
               <Plus size={13} />
@@ -1019,7 +1174,7 @@ export function ConversationChatView({
             ) : null}
 
             <div className="mt-6 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {STARTER_PROMPTS.map((prompt) => (
+              {starterPrompts.map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -1066,6 +1221,25 @@ export function ConversationChatView({
           </button>
         )}
       </div>
+
+      {/* Compact truncation notice when earlier context was trimmed to fit the model window */}
+      {lastContextStatus &&
+        (lastContextStatus.truncatedSections.length > 0 ||
+          lastContextStatus.careerReducedOrOmitted) && (
+          <div className="shrink-0 px-4 pt-1 sm:px-6" data-testid="conversation-context-truncated-notice">
+            <div className="mx-auto max-w-[760px]">
+              <Notice
+                tone="info"
+                compact
+                message={
+                  lastContextStatus.truncatedSections.length > 0
+                    ? `Context trimmed to fit model window (${lastContextStatus.truncatedSections.join(", ")}).`
+                    : "Some Career Memory items were omitted to fit the model window."
+                }
+              />
+            </div>
+          </div>
+        )}
 
       {/* Centered bottom multiline composer (state-isolated to keep typing lag-free) */}
       <ConversationComposer

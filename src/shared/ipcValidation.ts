@@ -405,6 +405,7 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
         "neverStealFocus",
         "hideFromDock",
         "visibleOnAllWorkspaces",
+        "alwaysOnTop",
       ]) {
         const b = asBoolean(out.overlay[boolKey]);
         if (b !== undefined) next[boolKey] = b;
@@ -1266,6 +1267,23 @@ export function validateOverlayDragDelta(
   );
   if (dx === 0 && dy === 0) return null;
   return { dx, dy };
+}
+
+export const EXPORT_HTML_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`;
+
+/**
+ * Strips any existing CSP meta tags and injects Eave's strict export CSP inside `<head>`
+ * (preserving attributes such as `<head lang="en">`) or at the top of the fragment.
+ */
+export function hardenExportHtmlWithCsp(html: string): string {
+  const stripped = html.replace(
+    /<meta\b[^>]*http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi,
+    "",
+  );
+  if (/<head(?:\s[^>]*)?>/i.test(stripped)) {
+    return stripped.replace(/<head(?:\s[^>]*)?>/i, (match) => `${match}${EXPORT_HTML_CSP}`);
+  }
+  return `${EXPORT_HTML_CSP}${stripped}`;
 }
 
 export function isAllowedExternalUrl(rawUrl: unknown): boolean {

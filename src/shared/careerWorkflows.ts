@@ -377,9 +377,14 @@ export function wrapUntrustedDocument(label: string, content: string, maxChars =
 function isApprovedForAiSummary(provenance?: {
   verification?: string;
   includeInAiContext?: boolean;
+  archived?: boolean;
 }): boolean {
   if (!provenance) return false;
-  return provenance.includeInAiContext !== false && provenance.verification !== "ai-suggested";
+  return (
+    provenance.includeInAiContext !== false &&
+    !provenance.archived &&
+    provenance.verification !== "ai-suggested"
+  );
 }
 
 /** Formats a compact, verified-only subset of `CareerProfile` or `MasterProfile` tailored for AI workflows. */
@@ -401,11 +406,19 @@ export function buildCompactVerifiedProfileSummary(profile: UnifiedCareerProfile
     sections.push(`Target roles: ${profile.targetRoles.slice(0, 5).join(", ")}`);
   }
 
+  const masterProfSummary =
+    "professionalSummary" in profile &&
+    profile.professionalSummary &&
+    profile.professionalSummary.text?.trim() &&
+    profile.professionalSummary.state !== "ai-draft"
+      ? profile.professionalSummary.text.trim()
+      : "";
   const confirmedSummary = profile.summaries.find((s) =>
     isApprovedForAiSummary(s.provenance),
   );
-  if (confirmedSummary) {
-    sections.push(`Confirmed Summary:\n${confirmedSummary.text.slice(0, 1_200)}`);
+  const summaryText = masterProfSummary || confirmedSummary?.text || "";
+  if (summaryText) {
+    sections.push(`Confirmed Summary:\n${summaryText.slice(0, 1_200)}`);
   }
 
   const confirmedSkills = profile.skills
