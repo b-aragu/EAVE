@@ -1,5 +1,6 @@
 import { app, BrowserWindow, safeStorage } from "electron";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   LLM_DEFAULT_MODELS,
@@ -16,6 +17,11 @@ import { migratePrivacySettings, PRIVACY_SCHEMA_VERSION } from "@shared/privacyS
 import { DEFAULT_WORKSPACE_SETTINGS, migrateWorkspaceSettings } from "@shared/workspace";
 import { NVIDIA_NIM_DEFAULT_BASE_URL } from "@shared/providers";
 import { DEFAULT_TTS_SETTINGS } from "@shared/tts";
+import {
+  DEFAULT_EYE_CONTACT_SETTINGS,
+  normalizeEyeContactSettings,
+  type EyeContactSettings,
+} from "@shared/eyeContact";
 import {
   createEmptyProfile,
   migrateProfileSettings,
@@ -95,6 +101,10 @@ export const DEFAULT_SETTINGS: Settings = {
     silenceMs: 900,
   },
   tts: { ...DEFAULT_TTS_SETTINGS },
+  eyeContact: {
+    ...DEFAULT_EYE_CONTACT_SETTINGS,
+    calibrationOffset: { ...DEFAULT_EYE_CONTACT_SETTINGS.calibrationOffset },
+  },
   appearance: {
     theme: "dark",
   },
@@ -229,6 +239,46 @@ function broadcast(settings: Settings): void {
   }
 }
 
+/**
+ * Non-destructive one-time import from legacy `~/.openbroadcast/config.json`
+ * when Eave settings do not yet contain an `eyeContact` section.
+ */
+export function migrateLegacyOpenBroadcastConfig(
+  rawConfig: unknown,
+  base: EyeContactSettings = DEFAULT_EYE_CONTACT_SETTINGS,
+): EyeContactSettings {
+  if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
+    return normalizeEyeContactSettings({}, base);
+  }
+  const r = rawConfig as Record<string, unknown>;
+  return normalizeEyeContactSettings(
+    {
+      cameraIndex: r.camera_index,
+      virtcamDevice: r.virtcam_device,
+      preset: r.performance_preset,
+      mode: r.performance_preset === "neural_quality" ? "neural" : base.mode,
+      strength: r.correction_strength,
+      amplification: r.amplification,
+      attentionOffset: r.attention_offset,
+      adaptiveNeural: r.adaptive_neural,
+      neuralInterval: r.neural_interval,
+      standbyEnabled: r.auto_activate_on_meeting,
+      autoSyncLiveInterview: r.auto_sync_eave_session,
+    },
+    base,
+  );
+}
+
+function readLegacyOpenBroadcastConfigFile(): unknown {
+  try {
+    const legacyPath = join(homedir(), ".openbroadcast", "config.json");
+    if (!existsSync(legacyPath)) return null;
+    return JSON.parse(readFileSync(legacyPath, "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
 export function getSettings(): Settings {
   if (cache) return cache;
   const platformInfo = getPlatformInfo();
@@ -256,7 +306,22 @@ export function getSettings(): Settings {
       raw as unknown as Record<string, unknown>,
       privacyMigrated,
     );
-    cache = migrateWorkspaceSettings(raw as unknown as Record<string, unknown>, profileMigrated);
+    const workspaceMigrated = migrateWorkspaceSettings(
+      raw as unknown as Record<string, unknown>,
+      profileMigrated,
+    );
+    if (!raw.eyeContact) {
+      workspaceMigrated.eyeContact = migrateLegacyOpenBroadcastConfig(
+        readLegacyOpenBroadcastConfigFile(),
+        DEFAULT_EYE_CONTACT_SETTINGS,
+      );
+    } else {
+      workspaceMigrated.eyeContact = normalizeEyeContactSettings(
+        raw.eyeContact,
+        DEFAULT_EYE_CONTACT_SETTINGS,
+      );
+    }
+    cache = workspaceMigrated;
 
     // Upgrade legacy plaintext API keys to OS keychain encryption cleanly when available.
     if (

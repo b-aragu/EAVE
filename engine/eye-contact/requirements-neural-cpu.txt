@@ -1,0 +1,4 @@
+# Optional CPU-only PyTorch runtime for DeepWarp Neural Quality mode (~250 MB).
+# Install alongside requirements-runtime.txt only when neural mode is desired.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.0.0

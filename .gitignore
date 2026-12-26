@@ -8,8 +8,13 @@ release/
 .env.local
 
 # Local model cache (downloaded on first use)
-models/
+/models/
 .cache/
+
+# Embedded Eye Contact Python virtualenv and bytecode
+engine/eye-contact/.venv/
+**/__pycache__/
+*.py[cod]
 
 # User data written at runtime
 keet-data/

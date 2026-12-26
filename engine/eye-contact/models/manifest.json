@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "models": {
+    "weights/face_landmarker.task": {
+      "bytes": 3758596,
+      "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+    },
+    "gaze_correction.pth": {
+      "bytes": 348339,
+      "sha256": "cb4430ccc753370756de18e93008fd5a3caa32cf9364f0e6db4012a746be2a1e"
+    },
+    "iris_segmenter.pth": {
+      "bytes": 248757,
+      "sha256": "e7e5d9dc87321cf1561ffdba2ff28255be52e678a0e64a5ebb6b1e946fe57925"
+    }
+  }
+}

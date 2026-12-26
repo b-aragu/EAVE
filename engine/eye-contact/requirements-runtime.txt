@@ -1,0 +1,7 @@
+# Lean headless runtime dependencies for Eave Eye Contact (~240-280 MB CPU-only).
+# Excludes PyQt6, CUDA/NVIDIA wheels, matplotlib, and training tools.
+opencv-python-headless>=4.8.0
+mediapipe>=1.0.0
+numpy>=1.24.0
+pyvirtualcam>=0.4.0
+psutil>=5.9.0

@@ -1,4 +1,6 @@
 import { execFileSync, spawn, type ChildProcessByStdio } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { delimiter, join } from "node:path";
 import type { Readable } from "node:stream";
 import type { SystemAudioBackendKind, SystemAudioCapabilities } from "@shared/types";
 
@@ -19,13 +21,30 @@ const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_SAMPLES = 2048; // 128ms @ 16 kHz mono
 const BYTES_PER_SAMPLE = 2; // s16le
 
-function hasBinary(cmd: string): boolean {
-  try {
-    execFileSync("which", [cmd], { stdio: "ignore", timeout: 1500 });
-    return true;
-  } catch {
-    return false;
+export function hasExecutableInPath(cmd: string, envPath: string = process.env.PATH ?? ""): boolean {
+  if (!cmd) return false;
+  if (cmd.includes("/")) {
+    try {
+      accessSync(cmd, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
   }
+  const dirs = envPath.split(delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      accessSync(join(dir, cmd), constants.X_OK);
+      return true;
+    } catch {
+      // Continue checking remaining PATH entries.
+    }
+  }
+  return false;
+}
+
+function hasBinary(cmd: string): boolean {
+  return hasExecutableInPath(cmd);
 }
 
 function getDefaultPulseMonitorSource(): string | null {

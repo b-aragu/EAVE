@@ -580,6 +580,35 @@ export function ControlApp(): JSX.Element {
     }
   }, [captureMicEnabled, captureSystemEnabled, captureMicDeviceId]);
 
+  const prevListeningForEyeContactRef = useRef(false);
+  useEffect(() => {
+    if (prevListeningForEyeContactRef.current === listening) return;
+    prevListeningForEyeContactRef.current = listening;
+    void window.eave.eyeContact?.setSessionActive?.(listening).catch(() => undefined);
+  }, [listening]);
+
+  useEffect(() => {
+    const offEye = window.eave.eyeContact?.onStatusChanged?.((snap) => {
+      if (snap.directWebcamAlert && !snap.status?.capturing) {
+        const camLabel =
+          snap.runtimeInfo?.virtcamLabel || snap.status?.virtcam_label || "Eave Camera";
+        feedback.banner({
+          dedupeKey: "eye-contact:direct-webcam",
+          tone: "info",
+          title: `Built-in webcam in use (${snap.directWebcamAlert.app})`,
+          message: `Switch your call camera to '${camLabel}' to activate Eye Contact automatically.`,
+          dismissible: true,
+          action: { label: "Eye Contact settings", kind: "open-eye-contact-settings" },
+        });
+      } else {
+        feedback.resolveBannersByPrefix("eye-contact:direct-webcam");
+      }
+    });
+    return () => {
+      offEye?.();
+    };
+  }, []);
+
   // Track window visibility events for overlay button state & subtle feedback.
   useEffect(() => {
     if (!window.eave.app.onWindowEvent) return;
@@ -1485,6 +1514,9 @@ export function ControlApp(): JSX.Element {
           break;
         case "open-tts-settings":
           openSettings("tts");
+          break;
+        case "open-eye-contact-settings":
+          openSettings("eye-contact");
           break;
         case "retry-listen":
           void start();

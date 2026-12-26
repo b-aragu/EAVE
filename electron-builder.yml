@@ -17,6 +17,14 @@ extraResources:
     to: icons/icon.png
   - from: build/tray
     to: tray
+  - from: engine/eye-contact
+    to: eye-contact
+    filter:
+      - "**/*"
+      - "!.venv/**"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+      - "!models/backups/**"
 mac:
   category: public.app-category.productivity
   icon: build/icon.icns

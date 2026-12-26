@@ -146,6 +146,8 @@ import { localWhisperManager, registerWhisperUserDataDirResolver } from "./stt/l
 import { LinuxSystemAudioManager } from "./audio/linuxSystemAudio";
 import { mainTtsService } from "./tts";
 import { localKokoroManager, registerKokoroUserDataDirResolver } from "./tts/localKokoroManager";
+import { eyeContactManager } from "./video/eyeContactManager";
+import type { EyeContactMode, EyeContactParamsPatch, EyeContactPreset } from "@shared/eyeContact";
 import { getPlatformInfo } from "./platform";
 import { dispatchOverlayDragBy } from "./overlayBoundsPersistence";
 import {
@@ -818,6 +820,7 @@ export function registerIpc(): void {
         appVersion: app.getVersion(),
         platform: getPlatformInfo(),
         systemAudio: systemAudioManager.getCapabilities(),
+        eyeContact: eyeContactManager.getDiagnosticsSummary(),
         snapshot,
         activeProviders: {
           llmProvider: settings.llm.provider,
@@ -2095,9 +2098,10 @@ export function registerIpc(): void {
     clearCareerBackupRecoveryNotice();
     return dismissSettingsBackupRecoveryNotice();
   });
-  ipcMain.handle(IPC.appEraseAllData, (e) => {
+  ipcMain.handle(IPC.appEraseAllData, async (e) => {
     assertTrustedSender(e, ["control"]);
     abortAllActiveLlmStreams();
+    await eyeContactManager.eraseLocalData();
     localWhisperManager.eraseAllModels();
     localKokoroManager.eraseAllModels();
     mainTtsService.abortAll();
@@ -2167,5 +2171,108 @@ export function registerIpc(): void {
     assertTrustedSender(e, ["control"]);
     const id = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
     return setActiveConversationThread(id);
+  });
+
+  // ---- eye contact engine (OpenBroadcast headless subprocess; control window only) ----
+  eyeContactManager.subscribe((snapshot) => {
+    safeSendToWebContents(getControlWindow()?.webContents, IPC.eyeContactStatusChanged, snapshot);
+  });
+  ipcMain.handle(IPC.eyeContactGetStatus, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.getSnapshot();
+  });
+  ipcMain.handle(IPC.eyeContactListDevices, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.listDevices();
+  });
+  ipcMain.handle(IPC.eyeContactStart, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.start();
+  });
+  ipcMain.handle(IPC.eyeContactStop, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.stop();
+  });
+  ipcMain.handle(IPC.eyeContactRestart, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.restart();
+  });
+  ipcMain.handle(IPC.eyeContactSetEnabled, (e, enabled: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const b = validateBooleanArg(enabled);
+    if (b === null) throw new Error("Invalid enabled flag.");
+    return eyeContactManager.setEnabled(b);
+  });
+  ipcMain.handle(IPC.eyeContactSetCamera, (e, cameraIndex: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (typeof cameraIndex !== "number" || !Number.isInteger(cameraIndex) || cameraIndex < 0 || cameraIndex > 64) {
+      throw new Error("Invalid camera index.");
+    }
+    return eyeContactManager.setCamera(cameraIndex);
+  });
+  ipcMain.handle(IPC.eyeContactSetMode, (e, mode: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (mode !== "geometric" && mode !== "neural") {
+      throw new Error("Invalid eye contact mode.");
+    }
+    return eyeContactManager.setMode(mode as EyeContactMode);
+  });
+  ipcMain.handle(IPC.eyeContactSetPreset, (e, preset: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (preset !== "ultra_low" && preset !== "balanced" && preset !== "neural_quality") {
+      throw new Error("Invalid performance preset.");
+    }
+    return eyeContactManager.setPreset(preset as EyeContactPreset);
+  });
+  ipcMain.handle(IPC.eyeContactSetParams, (e, raw: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Invalid parameters payload.");
+    }
+    const r = raw as Record<string, unknown>;
+    const patch: EyeContactParamsPatch = {};
+    if (typeof r.strength === "number" && Number.isFinite(r.strength)) {
+      patch.strength = Math.max(0, Math.min(1, r.strength));
+    }
+    if (typeof r.amplification === "number" && Number.isFinite(r.amplification)) {
+      patch.amplification = Math.max(1, Math.min(5, r.amplification));
+    }
+    if (typeof r.attention_offset === "number" && Number.isFinite(r.attention_offset)) {
+      patch.attention_offset = Math.max(-0.5, Math.min(0.5, r.attention_offset));
+    }
+    if (typeof r.adaptive_neural === "boolean") {
+      patch.adaptive_neural = r.adaptive_neural;
+    }
+    if (typeof r.neural_interval === "number" && Number.isInteger(r.neural_interval)) {
+      patch.neural_interval = Math.max(1, Math.min(8, r.neural_interval));
+    }
+    return eyeContactManager.setParams(patch);
+  });
+  ipcMain.handle(IPC.eyeContactSetStandby, (e, enabled: unknown, autoSyncSession: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const b = validateBooleanArg(enabled);
+    if (b === null) return { ok: false, code: "INVALID_PARAMS", error: "enabled must be boolean", snapshot: eyeContactManager.getSnapshot() };
+    const sync = typeof autoSyncSession === "boolean" ? autoSyncSession : undefined;
+    return eyeContactManager.setStandby(b, sync);
+  });
+  ipcMain.handle(IPC.eyeContactSetSessionActive, (e, active: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const b = validateBooleanArg(active);
+    if (b === null) return { ok: false, code: "INVALID_PARAMS", error: "active must be boolean", snapshot: eyeContactManager.getSnapshot() };
+    return eyeContactManager.setSessionActive(b);
+  });
+  ipcMain.handle(IPC.eyeContactCalibrate, (e, action: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (action !== "start" && action !== "stop" && action !== "reset") {
+      throw new Error("Invalid calibration action.");
+    }
+    return eyeContactManager.calibrate(action);
+  });
+  ipcMain.handle(IPC.eyeContactSetVirtcam, (e, enabled: unknown, device: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const b = validateBooleanArg(enabled);
+    if (b === null) throw new Error("Invalid virtual camera flag.");
+    const dev = typeof device === "string" && /^\/dev\/video\d+$/.test(device.trim()) ? device.trim() : undefined;
+    return eyeContactManager.setVirtcam(b, dev);
   });
 }

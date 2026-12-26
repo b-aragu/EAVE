@@ -7,6 +7,14 @@ import {
   powerMonitor,
 } from "electron";
 import { abortAllActiveLlmStreams, registerIpc } from "./ipc";
+import {
+  eyeContactManager,
+  registerEyeContactEnvResolvers,
+  registerEyeContactSettingsHooks,
+  registerEyeContactUserDataDirResolver,
+} from "./video/eyeContactManager";
+import { getSettings, saveSettings } from "./settings";
+import { DEFAULT_EYE_CONTACT_SETTINGS } from "@shared/eyeContact";
 import { recoverActiveSessionsInStore } from "./careerStore";
 import {
   createControlWindow,
@@ -22,7 +30,7 @@ import {
   togglePanicHide,
 } from "./windows";
 import { getAppIconImage, getAppIconPath } from "./appIcon";
-import { createTray, destroyTray } from "./tray";
+import { createTray, destroyTray, updateTrayEyeContactState } from "./tray";
 import { safeSendToWebContents } from "./safeIpc";
 import { IPC } from "@shared/ipc";
 import { buildContentSecurityPolicy } from "@shared/ipcValidation";
@@ -209,13 +217,40 @@ function bootstrap(): void {
     const dockIcon = getAppIconImage();
     if (dockIcon) app.dock?.setIcon(dockIcon);
   }
+  registerEyeContactUserDataDirResolver(() => app.getPath("userData"));
+  registerEyeContactEnvResolvers({
+    isPackaged: () => app.isPackaged,
+    resourcesPath: () => process.resourcesPath,
+  });
+  registerEyeContactSettingsHooks({
+    getSettings: () => getSettings().eyeContact ?? DEFAULT_EYE_CONTACT_SETTINGS,
+    saveSettings: (patch) => {
+      saveSettings({ eyeContact: patch });
+    },
+  });
+  eyeContactManager.subscribe((snap) => {
+    updateTrayEyeContactState(snap.state, snap.state === "active");
+  });
+
   setupSession();
   registerIpc();
   createWindows();
+  const controlWin = getControlWindow();
+  controlWin?.webContents.on("render-process-gone", () => {
+    void eyeContactManager.setSessionActive(false);
+  });
+  controlWin?.on("closed", () => {
+    void eyeContactManager.setSessionActive(false);
+  });
   createTray();
   registerShortcuts();
   powerMonitor.on("resume", onPowerResumeOrUnlock);
   powerMonitor.on("unlock-screen", onPowerResumeOrUnlock);
+  // Arm Eave Eye Contact standby shortly after launch so the virtual camera is ready
+  // without delaying window startup or opening the webcam LED.
+  setTimeout(() => {
+    void eyeContactManager.initAutoStandby();
+  }, 1500);
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -242,8 +277,17 @@ if (!gotLock) {
     if (process.platform !== "darwin") app.quit();
   });
 
-  app.on("before-quit", () => {
+  let eyeContactQuitHandled = false;
+
+  app.on("before-quit", (event) => {
     markAppQuitting();
+    if (!eyeContactQuitHandled && eyeContactManager.isRunning()) {
+      event.preventDefault();
+      eyeContactQuitHandled = true;
+      void eyeContactManager.shutdown().finally(() => {
+        app.quit();
+      });
+    }
   });
 
   app.on("will-quit", () => {
@@ -254,6 +298,7 @@ if (!gotLock) {
     }
     flushOverlayBoundsPersistence();
     abortAllActiveLlmStreams();
+    eyeContactManager.forceKillSync();
     powerMonitor.removeListener("resume", onPowerResumeOrUnlock);
     powerMonitor.removeListener("unlock-screen", onPowerResumeOrUnlock);
     globalShortcut.unregisterAll();

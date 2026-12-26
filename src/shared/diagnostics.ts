@@ -453,6 +453,21 @@ export function applyModelDiscoveryResult(
   rec.discoveredModelCount = result.models.length;
 }
 
+export interface SafeEyeContactDiagnostics {
+  state: string;
+  available: boolean;
+  preset: string | null;
+  mode: string | null;
+  virtcamActive: boolean;
+  virtcamAvailable: boolean;
+  cameraFps: number | null;
+  processedFps: number | null;
+  cpuPercent: number | null;
+  memoryMb: number | null;
+  lastErrorCode: string | null;
+  lastError: string | null;
+}
+
 export interface SafeDiagnosticsExportBundle {
   schemaVersion: 1;
   exportedAt: string;
@@ -462,6 +477,7 @@ export interface SafeDiagnosticsExportBundle {
     "platform" | "sessionType" | "desktopEnv" | "captureProtection" | "nativeContentProtection"
   >;
   systemAudio: Pick<SystemAudioCapabilities, "available" | "backend" | "requiresScreenSharePrompt">;
+  eyeContact?: SafeEyeContactDiagnostics;
   activeProviders: {
     llmProvider: LlmProviderId;
     llmModel: string;
@@ -503,6 +519,7 @@ export function buildSafeDiagnosticsExportBundle(input: {
   appVersion: string;
   platform: PlatformInfo;
   systemAudio: SystemAudioCapabilities;
+  eyeContact?: SafeEyeContactDiagnostics;
   snapshot: DiagnosticsSnapshot;
   activeProviders: SafeDiagnosticsExportBundle["activeProviders"];
   knownSecrets?: (string | undefined)[];
@@ -530,6 +547,14 @@ export function buildSafeDiagnosticsExportBundle(input: {
       backend: input.systemAudio.backend,
       requiresScreenSharePrompt: input.systemAudio.requiresScreenSharePrompt,
     },
+    ...(input.eyeContact
+      ? {
+          eyeContact: {
+            ...input.eyeContact,
+            lastError: cleanText(input.eyeContact.lastError),
+          },
+        }
+      : {}),
     activeProviders: {
       llmProvider: input.activeProviders.llmProvider,
       llmModel: redactSecrets(input.activeProviders.llmModel, secrets).slice(0, 120),

@@ -17,6 +17,7 @@ export type FeedbackActionKind =
   | "open-audio-settings"
   | "open-speech-settings"
   | "open-tts-settings"
+  | "open-eye-contact-settings"
   | "retry-listen"
   | "retry-answer"
   | "open-setup";

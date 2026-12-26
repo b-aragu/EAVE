@@ -26,6 +26,7 @@ import {
 } from "@shared/types";
 import { getSystemAudioCapabilities } from "../lib/audio";
 import type { LocalWhisperStatus } from "@shared/whisperModels";
+import type { EyeContactStateSnapshot } from "@shared/eyeContact";
 import { formatShortDate } from "../career/careerUiHelpers";
 import { CvImportModal, type CvImportCompletionResult } from "../career/CvImportModal";
 import { Disclosure } from "../components/Disclosure";
@@ -35,6 +36,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Eye,
   ICON_STROKE,
   Mic,
   Search,
@@ -167,7 +169,25 @@ export function LiveInterviewSetupPanel({
   const [sessionExternalConsent, setSessionExternalConsent] = useState(false);
   const [whisperStatus, setWhisperStatus] = useState<LocalWhisperStatus | null>(null);
   const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
+  const [eyeContactSnap, setEyeContactSnap] = useState<EyeContactStateSnapshot | null>(null);
   const [panelTab, setPanelTab] = useState<"setup" | "history">("setup");
+
+  useEffect(() => {
+    let active = true;
+    void window.eave.eyeContact
+      ?.getStatus?.()
+      .then((snap) => {
+        if (active) setEyeContactSnap(snap);
+      })
+      .catch(() => undefined);
+    const off = window.eave.eyeContact?.onStatusChanged?.((snap) => {
+      if (active) setEyeContactSnap(snap);
+    });
+    return () => {
+      active = false;
+      off?.();
+    };
+  }, []);
 
   useEffect(() => {
     void getSystemAudioCapabilities().then(setSysCaps).catch(() => undefined);
@@ -1442,6 +1462,56 @@ export function LiveInterviewSetupPanel({
                       {settings.stt.provider === "local-whisper" && whisperStatus && whisperStatus.state !== "ready"
                         ? "Install Whisper"
                         : "Speech settings"}
+                    </Button>
+                  </div>
+
+                  {/* Eye contact row */}
+                  <div className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+                    {eyeContactSnap?.state === "active" || eyeContactSnap?.state === "standby" ? (
+                      <CheckCircle2
+                        size={17}
+                        strokeWidth={ICON_STROKE}
+                        className="shrink-0 text-state-success"
+                        aria-hidden="true"
+                      />
+                    ) : eyeContactSnap?.state === "camera_unavailable" ||
+                      eyeContactSnap?.state === "virtcam_unavailable" ? (
+                      <AlertTriangle
+                        size={17}
+                        strokeWidth={ICON_STROKE}
+                        className="shrink-0 text-state-warning"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Eye
+                        size={17}
+                        strokeWidth={ICON_STROKE}
+                        className="shrink-0 text-ink-muted"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="font-body-strong text-ink-primary">Eye contact</div>
+                      <div className="break-words font-caption2 leading-snug text-ink-muted">
+                        {eyeContactSnap?.state === "active"
+                          ? `Active · ${(eyeContactSnap.status?.metrics?.fps?.processed ?? 0).toFixed(0)} FPS`
+                          : eyeContactSnap?.state === "standby"
+                            ? "Standby ready · auto-activates with Live Interview"
+                            : eyeContactSnap?.state === "model_loading"
+                              ? "Loading neural model…"
+                              : eyeContactSnap?.state === "camera_unavailable"
+                                ? "Webcam unavailable or held by another app"
+                                : eyeContactSnap?.state === "virtcam_unavailable"
+                                  ? "Virtual camera not detected (optional)"
+                                  : eyeContactSnap?.state === "recovering"
+                                    ? "Recovering automatically…"
+                                    : eyeContactSnap?.available === false
+                                      ? "Eye Contact module not installed (optional)"
+                                      : "Off / standby disabled (optional)"}
+                      </div>
+                    </div>
+                    <Button variant="secondary" size="xs" onClick={() => onOpenSettings("eye-contact")}>
+                      Eye contact
                     </Button>
                   </div>
                 </div>

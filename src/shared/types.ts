@@ -386,6 +386,8 @@ export interface CaptureSettings {
   silenceMs: number;
 }
 
+import type { EyeContactSettings } from "./eyeContact";
+
 export interface Settings {
   stt: SttSettings;
   llm: LlmSettings;
@@ -403,6 +405,7 @@ export interface Settings {
   overlay: OverlaySettings;
   capture: CaptureSettings;
   tts?: TtsSettings;
+  eyeContact?: EyeContactSettings;
   appearance: AppearanceSettings;
   onboarding?: {
     completed: boolean;

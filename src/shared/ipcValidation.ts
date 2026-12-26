@@ -94,6 +94,7 @@ const ALLOWED_SETTINGS_TOP_KEYS = new Set([
   "overlay",
   "capture",
   "tts",
+  "eyeContact",
   "appearance",
   "onboarding",
   "workspace",
@@ -450,6 +451,60 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       const silenceMs = clampFinite(out.capture.silenceMs, 100, 10_000);
       if (silenceMs !== undefined) next.silenceMs = Math.round(silenceMs);
       out.capture = next;
+    }
+  }
+
+  if (out.eyeContact !== undefined) {
+    if (!isPlainObject(out.eyeContact)) {
+      delete out.eyeContact;
+    } else {
+      const next: Record<string, unknown> = {};
+      const enabled = asBoolean(out.eyeContact.enabled);
+      if (enabled !== undefined) next.enabled = enabled;
+      const standbyEnabled = asBoolean(out.eyeContact.standbyEnabled);
+      if (standbyEnabled !== undefined) next.standbyEnabled = standbyEnabled;
+      const autoSync = asBoolean(out.eyeContact.autoSyncLiveInterview);
+      if (autoSync !== undefined) next.autoSyncLiveInterview = autoSync;
+      const camIdx = clampFinite(out.eyeContact.cameraIndex, 0, 64);
+      if (camIdx !== undefined && Number.isInteger(camIdx)) next.cameraIndex = camIdx;
+      const vcam = asBoundedString(out.eyeContact.virtcamDevice, 128);
+      if (vcam !== undefined && !/[\r\n\0]/.test(vcam)) {
+        const trimmed = vcam.trim();
+        if (trimmed && (/^\/dev\/video\d+$/.test(trimmed) || !trimmed.startsWith("/"))) {
+          next.virtcamDevice = trimmed;
+        }
+      }
+      if (
+        out.eyeContact.preset === "ultra_low" ||
+        out.eyeContact.preset === "balanced" ||
+        out.eyeContact.preset === "neural_quality"
+      ) {
+        next.preset = out.eyeContact.preset;
+      }
+      if (out.eyeContact.mode === "geometric" || out.eyeContact.mode === "neural") {
+        next.mode = out.eyeContact.mode;
+      }
+      const strength = clampFinite(out.eyeContact.strength, 0, 1);
+      if (strength !== undefined) next.strength = strength;
+      const amplification = clampFinite(out.eyeContact.amplification, 1, 5);
+      if (amplification !== undefined) next.amplification = amplification;
+      const attentionOffset = clampFinite(out.eyeContact.attentionOffset, -0.5, 0.5);
+      if (attentionOffset !== undefined) next.attentionOffset = attentionOffset;
+      const adaptiveNeural = asBoolean(out.eyeContact.adaptiveNeural);
+      if (adaptiveNeural !== undefined) next.adaptiveNeural = adaptiveNeural;
+      const neuralInterval = clampFinite(out.eyeContact.neuralInterval, 1, 8);
+      if (neuralInterval !== undefined && Number.isInteger(neuralInterval)) {
+        next.neuralInterval = neuralInterval;
+      }
+      if (isPlainObject(out.eyeContact.calibrationOffset)) {
+        const cal: Record<string, number> = {};
+        const yaw = clampFinite(out.eyeContact.calibrationOffset.yaw, -0.5, 0.5);
+        const pitch = clampFinite(out.eyeContact.calibrationOffset.pitch, -0.5, 0.5);
+        if (yaw !== undefined) cal.yaw = yaw;
+        if (pitch !== undefined) cal.pitch = pitch;
+        if (Object.keys(cal).length > 0) next.calibrationOffset = cal;
+      }
+      out.eyeContact = next;
     }
   }
 

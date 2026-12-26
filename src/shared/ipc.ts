@@ -51,6 +51,23 @@ export const IPC = {
   systemAudioChunk: "system-audio:chunk",
   systemAudioEnded: "system-audio:ended",
 
+  // eye contact embedded Python engine (control window only)
+  eyeContactGetStatus: "eye-contact:get-status",
+  eyeContactListDevices: "eye-contact:list-devices",
+  eyeContactStart: "eye-contact:start",
+  eyeContactStop: "eye-contact:stop",
+  eyeContactRestart: "eye-contact:restart",
+  eyeContactSetEnabled: "eye-contact:set-enabled",
+  eyeContactSetCamera: "eye-contact:set-camera",
+  eyeContactSetMode: "eye-contact:set-mode",
+  eyeContactSetPreset: "eye-contact:set-preset",
+  eyeContactSetParams: "eye-contact:set-params",
+  eyeContactSetStandby: "eye-contact:set-standby",
+  eyeContactSetSessionActive: "eye-contact:set-session-active",
+  eyeContactCalibrate: "eye-contact:calibrate",
+  eyeContactSetVirtcam: "eye-contact:set-virtcam",
+  eyeContactStatusChanged: "eye-contact:status-changed",
+
   // tts (local neural Kokoro, system, & optional cloud speech synthesis)
   ttsGetStatus: "tts:get-status",
   ttsSpeakChunk: "tts:speak-chunk",

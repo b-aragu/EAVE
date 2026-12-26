@@ -18,6 +18,12 @@ import type {
   TtsSpeakChunkRequest,
 } from "@shared/tts";
 import type {
+  EyeContactMode,
+  EyeContactParamsPatch,
+  EyeContactPreset,
+  EyeContactStateSnapshot,
+} from "@shared/eyeContact";
+import type {
   RendererSettings,
   SettingsPatch,
   ApiKeyProvider,
@@ -111,6 +117,28 @@ const api: EaveApi = {
     stop: () => ipcRenderer.invoke(IPC.systemAudioStop),
     onChunk: (cb) => subscribe(IPC.systemAudioChunk, cb),
     onEnded: (cb) => subscribe(IPC.systemAudioEnded, cb),
+  },
+  eyeContact: {
+    getStatus: () => ipcRenderer.invoke(IPC.eyeContactGetStatus),
+    listDevices: () => ipcRenderer.invoke(IPC.eyeContactListDevices),
+    start: () => ipcRenderer.invoke(IPC.eyeContactStart),
+    stop: () => ipcRenderer.invoke(IPC.eyeContactStop),
+    restart: () => ipcRenderer.invoke(IPC.eyeContactRestart),
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke(IPC.eyeContactSetEnabled, enabled),
+    setCamera: (cameraIndex: number) => ipcRenderer.invoke(IPC.eyeContactSetCamera, cameraIndex),
+    setMode: (mode: EyeContactMode) => ipcRenderer.invoke(IPC.eyeContactSetMode, mode),
+    setPreset: (preset: EyeContactPreset) => ipcRenderer.invoke(IPC.eyeContactSetPreset, preset),
+    setParams: (patch: EyeContactParamsPatch) => ipcRenderer.invoke(IPC.eyeContactSetParams, patch),
+    setStandby: (enabled: boolean, autoSyncSession?: boolean) =>
+      ipcRenderer.invoke(IPC.eyeContactSetStandby, enabled, autoSyncSession),
+    setSessionActive: (active: boolean) =>
+      ipcRenderer.invoke(IPC.eyeContactSetSessionActive, active),
+    calibrate: (action: "start" | "stop" | "reset") =>
+      ipcRenderer.invoke(IPC.eyeContactCalibrate, action),
+    setVirtcam: (enabled: boolean, device?: string) =>
+      ipcRenderer.invoke(IPC.eyeContactSetVirtcam, enabled, device),
+    onStatusChanged: (cb) =>
+      subscribe<EyeContactStateSnapshot>(IPC.eyeContactStatusChanged, cb),
   },
   overlay: {
     toggle: () => ipcRenderer.send(IPC.overlayToggle),

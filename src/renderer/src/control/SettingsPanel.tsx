@@ -56,6 +56,7 @@ import { AiProvidersPanel } from "../components/AiProvidersPanel";
 import { AudioCheck } from "../components/AudioCheck";
 import { SecureKeyField } from "../components/SecureKeyField";
 import { VoiceSettingsPanel } from "../components/VoiceSettingsPanel";
+import { EyeContactSettingsPanel } from "../components/EyeContactSettingsPanel";
 import { WhisperSetupCard } from "../components/WhisperSetupCard";
 import { HowEaveWorks } from "../components/HowEaveWorks";
 import {
@@ -65,6 +66,7 @@ import {
   Briefcase,
   Check,
   Cpu,
+  Eye,
   FileText,
   ICON_STROKE,
   KeyRound,
@@ -112,6 +114,7 @@ export type SettingsSection =
   | "audio"
   | "speech"
   | "tts"
+  | "eye-contact"
   // Context
   | "profile"
   | "session-context"
@@ -149,6 +152,7 @@ const NAV_GROUPS: NavGroup[] = [
       { id: "audio", label: "Audio devices", icon: Volume2 },
       { id: "speech", label: "Speech recognition", icon: AudioLines },
       { id: "tts", label: "Speech playback", icon: Volume2 },
+      { id: "eye-contact", label: "Eye contact", icon: Eye },
     ],
   },
   {
@@ -1537,6 +1541,8 @@ export function SettingsPanel({
                 savePatch={savePatch}
               />
             )}
+
+            {section === "eye-contact" && <EyeContactSettingsPanel />}
 
             {section === "ai" && (
               <AiProvidersPanel

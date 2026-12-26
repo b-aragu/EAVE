@@ -42,6 +42,13 @@ import type {
 } from "./cvImport";
 import type { AppWindowEvent, OverlaySyncPayload } from "./ipc";
 import type {
+  EyeContactMode,
+  EyeContactOperationResult,
+  EyeContactParamsPatch,
+  EyeContactPreset,
+  EyeContactStateSnapshot,
+} from "./eyeContact";
+import type {
   LocalWhisperStatus,
   WhisperInstallProgress,
   WhisperOperationResult,
@@ -219,6 +226,27 @@ export interface EaveApi {
     onEnded: (
       cb: (ev: { captureId: string; reason: string; unexpected: boolean }) => void,
     ) => () => void;
+  };
+  /** Embedded Eave Eye Contact engine (control window only; no competing camera in Electron). */
+  eyeContact: {
+    getStatus: () => Promise<EyeContactStateSnapshot>;
+    listDevices: () => Promise<EyeContactOperationResult>;
+    start: () => Promise<EyeContactOperationResult>;
+    stop: () => Promise<EyeContactOperationResult>;
+    restart: () => Promise<EyeContactOperationResult>;
+    setEnabled: (enabled: boolean) => Promise<EyeContactOperationResult>;
+    setCamera: (cameraIndex: number) => Promise<EyeContactOperationResult>;
+    setMode: (mode: EyeContactMode) => Promise<EyeContactOperationResult>;
+    setPreset: (preset: EyeContactPreset) => Promise<EyeContactOperationResult>;
+    setParams: (patch: EyeContactParamsPatch) => Promise<EyeContactOperationResult>;
+    setStandby: (
+      enabled: boolean,
+      autoSyncSession?: boolean,
+    ) => Promise<EyeContactOperationResult>;
+    setSessionActive: (active: boolean) => Promise<EyeContactOperationResult>;
+    calibrate: (action: "start" | "stop" | "reset") => Promise<EyeContactOperationResult>;
+    setVirtcam: (enabled: boolean, device?: string) => Promise<EyeContactOperationResult>;
+    onStatusChanged: (cb: (snapshot: EyeContactStateSnapshot) => void) => () => void;
   };
   overlay: {
     toggle: () => void;
