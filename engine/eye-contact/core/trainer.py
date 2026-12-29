@@ -32,12 +32,17 @@ GAZE_BUCKETS = ("center", "left", "right", "up", "down")
 
 
 def classify_gaze_bucket(offset):
-    """Assign a normalized (ox, oy) gaze offset into one of 5 directional buckets."""
+    """Assign a normalized (ox, oy) gaze offset into one of 5 directional buckets.
+
+    Vertical eye displacement is naturally ~2-3x smaller than horizontal because
+    of the eyelid opening, so scale `oy` when assigning buckets to keep Up/Down balanced.
+    """
     ox = float(offset[0])
     oy = float(offset[1])
-    if math.hypot(ox, oy) < 0.055:
+    scaled_y = oy * 2.2
+    if math.hypot(ox, scaled_y) < 0.065:
         return "center"
-    if abs(ox) >= abs(oy):
+    if abs(ox) >= abs(scaled_y):
         return "left" if ox < 0.0 else "right"
     return "up" if oy < 0.0 else "down"
 

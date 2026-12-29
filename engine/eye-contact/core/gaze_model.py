@@ -233,16 +233,17 @@ def compute_gaze_loss(pred, target, inputs, flow=None, delta=None):
     total = weighted_charb + 1.5 * skin_anchor + 0.75 * grad_loss + 0.2 * range_loss
 
     # DeepWarp flow smoothness (TV) prevents jagged/double-eye warp artifacts
+    # without crushing real iris displacement on low-contrast webcam eyes.
     if flow is not None:
         flow_tv = (
             torch.abs(flow[:, :, 1:, :] - flow[:, :, :-1, :]).mean()
             + torch.abs(flow[:, 1:, :, :] - flow[:, :-1, :, :]).mean()
         )
-        total = total + 0.08 * flow_tv
+        total = total + 0.008 * flow_tv
 
     # Delta sparsity pushes the network to use crisp flow warping over blurry RGB delta
     if delta is not None:
-        total = total + 0.15 * torch.abs(delta).mean()
+        total = total + 0.20 * torch.abs(delta).mean()
 
     return total
 
