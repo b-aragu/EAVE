@@ -82,3 +82,29 @@ Added directly inside **Settings → Eye contact** (also linked via **Live Inter
   - Isolated Linux hardware check (`/dev/video0`, temp `--data-dir`, `engine/eye-contact/.venv/bin/python`): `ready` (`models_verified=True`, `neural_loaded=False`, `source="bundled"`) → `configure(standby)` → `set_preview(compare=True)` **`(240, 640, 3)` JPEG** → `set_preview(compare=False)` **`(480, 640, 3)` JPEG** → `train_start` (`collecting` `"Look LEFT"`) → `train_cancel` (`cancelled`) → `set_preview(False, stop_capture=True)` (`service_mode="standby"`, `capturing=False`) → `shutdown` (`exit_code=0`, `lock_exists=False`, bundled `gaze_correction.pth` SHA-256 unchanged, zero orphan processes).
   - Visually inspected decoded compare JPEG (`640×240`).
   - Note: Full end-to-end 20 s training completion with a lit face in frame was not run during automated verification (camera pointed upward at wall/ceiling), and Windows/macOS virtual camera paths remain unverified on Linux.
+
+## 7. Training Pipeline v2 — Sharper Targets, Warm-Start & Guided UX
+
+Upgraded the entire Eye Contact personal training pipeline (keeping zero PyQt6 dependencies and lazy PyTorch imports):
+
+- **Sharper geometric targets (`core/eye_corrector.py`)**: Upgraded RGB iris warp from `cv2.INTER_LINEAR` to `cv2.INTER_CUBIC` (clipped to `[0, 255]`), while keeping alpha masks linear to avoid halos.
+- **Improved DeepWarp loss & quality filtering (`core/gaze_model.py`)**:
+  - `GazeCorrectionNet.forward(..., return_aux=True)` exposes `(corrected, flow, delta)` for training regularizers (default `return_aux=False` keeps inference unchanged).
+  - Upgraded `compute_gaze_loss()` to **Charbonnier loss** (`10×` weight on changed iris/sclera pixels) + **skin-identity anchor** (`1.5×` on static skin/eyelids) + **eye-focused gradient loss** (`0.75×`) + **DeepWarp flow TV smoothness** (`0.08×`) + **delta sparsity regularization** (`0.15×`).
+  - Added `assess_eye_patch_quality()` checking luminance, glare, and Laplacian sharpness, plus `identity_mode=True` for exact zero-artifact center-gaze pairs and `cal_offset` alignment with `NeuralCorrector`.
+- **Upgraded trainer (`core/trainer.py`)**:
+  - 5-direction bucketing (`center`/`left`/`right`/`up`/`down`), near-duplicate frame filtering, and atomic incremental dataset storage (`personal_pairs.npz`, capped per bucket at 120 pairs / 600 max).
+  - Warm-start fine-tuning from bundled/existing checkpoint, stratified 80/20 train/val split, balanced `WeightedRandomSampler`, richer brightness/contrast/color-temp/gamma/noise/flip augmentations, warmup + cosine LR, EMA shadow weights, early stopping, and a validation safety gate (refuses to overwrite a working model unless `val_loss < baseline_loss * 0.98`).
+  - Emits `improvement_pct`, `sharpness_ratio`, `quality_grade` (`excellent` / `good` / `fair`), and per-direction `coverage` into `gaze_correction.meta.json`.
+- **Guided visual target UX (`service.py`, `EyeContactSettingsPanel.tsx`)**:
+  - `0.55 s` settle pause before sampling each step (prevents mid-saccade blur), ~12 Hz capture, optional lazy `IrisSegmenter` mask support, and automatic neutral `cal_offset` calibration from Step 1.
+  - Animated glowing target dot inside the live camera preview, live amber coaching pills for dark/glare/blur/no-face frames, 5-direction coverage indicators (`C`/`L`/`R`/`U`/`D`), **Quick (~18s)** / **Train personal model (~30s)** / **Add lighting / samples (~18s)** modes, auto-switch to Compare view on completion, and inline Quality / Clarity gain / Sharpness / Directions summary strip.
+- **Verification (2026-12-29)**:
+  - `py_compile` on all 5 Python files: **PASS**.
+  - Synthetic warm-start CPU training (`engine/eye-contact/.venv/bin/python`, 2-core Intel i5-7200U):
+    - `RUN1_STANDARD` (120 pairs, 35 ep, contended CPU): **`ok=True`**, `warm_started=True`, **`+66.0%`** clarity gain, **`78.7%`** sharpness, grade **`good`**.
+    - `RUN2_APPEND` (170 pairs via `personal_pairs.npz`, 20 ep): **`ok=True`**, **`+86.8%`** clarity gain, **`86.3%`** sharpness, grade **`excellent`**, loaded cleanly by `NeuralCorrector`.
+    - `IDLE_CPU_25EP` (120 pairs, 25 ep, idle CPU): **`38.98 s`**, **`ok=True`**, **`+77.8%`** clarity gain, **`82.0%`** sharpness, grade **`excellent`**.
+  - Real `/dev/video0` hardware check (`train_start(mode="quick")`): emitted `step_index: 1/6`, `target: {x: 0.5, y: 0.08}`, `quality_hint: "ok"`, `coverage` → `train_cancel` (`cancelled`) → `set_preview(False, stop_capture=True)` (`standby`) → `shutdown` (`exit_code=0`, `lock_exists=False`, bundled `gaze_correction.pth` SHA-256 unchanged).
+  - `npm run typecheck && npm run lint && npm test && npm run build`: **PASS** (**228/228** tests passing).
+  - Note: Full end-to-end training completion with a lit face in frame was not run during automated verification (webcam aimed upward at wall/ceiling), and Windows/macOS virtual camera paths remain unverified on Linux.

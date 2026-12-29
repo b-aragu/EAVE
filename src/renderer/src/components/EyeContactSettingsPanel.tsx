@@ -71,6 +71,32 @@ const RENAME_LOOPBACK_CMD =
 const SETUP_LOOPBACK_CMD =
   'sudo apt install -y v4l2loopback-dkms v4l2loopback-utils && echo \'options v4l2loopback devices=1 video_nr=10 card_label="Eave Camera" exclusive_caps=1\' | sudo tee /etc/modprobe.d/v4l2loopback.conf && echo v4l2loopback | sudo tee /etc/modules-load.d/v4l2loopback.conf && sudo modprobe v4l2loopback';
 
+const QUALITY_HINT_LABELS: Record<string, string> = {
+  no_face: "Move your face into frame",
+  too_dark: "Too dark — face a light source",
+  too_bright: "Too bright — reduce backlighting",
+  glare: "Glare detected — tilt slightly",
+  blurry: "Hold steady — image blurry",
+  blink: "Keep eyes open briefly",
+  eye_too_small: "Move a little closer to your camera",
+  out_of_frame: "Keep both eyes inside the frame",
+};
+
+const COVERAGE_ITEMS: ReadonlyArray<[keyof NonNullable<EyeContactTrainingProgress["coverage"]>, string]> = [
+  ["center", "C"],
+  ["left", "L"],
+  ["right", "R"],
+  ["up", "U"],
+  ["down", "D"],
+];
+
+function formatQualityGrade(grade?: string): string {
+  if (grade === "excellent") return "Excellent";
+  if (grade === "good") return "Good";
+  if (grade === "fair") return "Fair";
+  return "";
+}
+
 export function EyeContactSettingsPanel(): JSX.Element {
   const [snapshot, setSnapshot] = useState<EyeContactStateSnapshot | null>(null);
   const [devices, setDevices] = useState<EyeContactDeviceList>({ cameras: [], virtcams: [] });
@@ -121,6 +147,9 @@ export function EyeContactSettingsPanel(): JSX.Element {
     });
     const offTraining = window.eave.eyeContact.onTrainingProgress?.((prog) => {
       setTraining(prog);
+      if (prog.phase === "completed") {
+        setPreviewCompare(true);
+      }
     });
     return () => {
       offStatus();
@@ -378,11 +407,35 @@ export function EyeContactSettingsPanel(): JSX.Element {
                   </span>
                 </>
               )}
+              {isTrainingRunning && training?.phase === "collecting" && training.target && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-300 ease-out"
+                  style={{
+                    left: `${Math.max(5, Math.min(95, training.target.x * 100))}%`,
+                    top: `${Math.max(6, Math.min(94, training.target.y * 100))}%`,
+                  }}
+                >
+                  <span className="relative flex h-9 w-9 items-center justify-center">
+                    <span className="absolute inset-0 rounded-full bg-[#8b7cf6]/35 animate-ping motion-reduce:animate-none" />
+                    <span className="absolute h-7 w-7 rounded-full border-2 border-[#a99cff] bg-[#1b1a33]/75 shadow-[0_0_16px_rgba(139,124,246,0.75)]" />
+                    <span className="relative h-2.5 w-2.5 rounded-full bg-white" />
+                  </span>
+                </div>
+              )}
               {isTrainingRunning && training?.message && (
-                <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
+                <div className="pointer-events-none absolute inset-x-4 top-3 flex flex-col items-center gap-1.5">
                   <span className="rounded-full border border-accent-border bg-black/75 px-3.5 py-1 font-caption1 font-medium text-white backdrop-blur-sm">
                     {training.message}
                   </span>
+                  {training.phase === "collecting" &&
+                    training.quality_hint &&
+                    training.quality_hint !== "ok" &&
+                    QUALITY_HINT_LABELS[training.quality_hint] && (
+                      <span className="rounded-full border border-state-warning-border bg-black/80 px-3 py-0.5 font-caption2 font-medium text-[#fbbf24] backdrop-blur-sm">
+                        {QUALITY_HINT_LABELS[training.quality_hint]}
+                      </span>
+                    )}
                 </div>
               )}
               {!isTrainingRunning && status?.calibrating && (
@@ -390,6 +443,30 @@ export function EyeContactSettingsPanel(): JSX.Element {
                   <span className="rounded-full border border-accent-border bg-black/75 px-3.5 py-1 font-caption1 font-medium text-white backdrop-blur-sm">
                     Look straight at your webcam lens… ({status.calibration_samples ?? 0} samples)
                   </span>
+                </div>
+              )}
+              {isTrainingRunning && training?.coverage && (
+                <div className="pointer-events-none absolute bottom-3 right-3 flex items-center gap-1 rounded-full bg-black/65 px-2 py-1 backdrop-blur-sm">
+                  {COVERAGE_ITEMS.map(([key, short]) => {
+                    const count = training.coverage?.[key] ?? 0;
+                    const filled = count >= 8;
+                    const partial = count > 0 && !filled;
+                    return (
+                      <span
+                        key={key}
+                        title={`${key}: ${count} pairs`}
+                        className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-caption2 font-medium ${
+                          filled
+                            ? "bg-state-success/25 text-state-success border border-state-success-border"
+                            : partial
+                              ? "bg-accent-tint text-accent-text border border-accent-border"
+                              : "bg-white/10 text-[#a3a8b8] border border-white/10"
+                        }`}
+                      >
+                        {short}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
               <div className="pointer-events-none absolute bottom-3 left-3">
@@ -838,19 +915,31 @@ export function EyeContactSettingsPanel(): JSX.Element {
                 <Sparkles size={15} strokeWidth={ICON_STROKE} className="text-accent-text" aria-hidden="true" />
                 Personal neural model &amp; training
               </div>
-              <span className="rounded-full border border-line bg-bg-subtle px-2 py-0.5 font-caption2 font-medium text-ink-secondary">
+              <span
+                className={`rounded-full border px-2 py-0.5 font-caption2 font-medium ${
+                  modelInfo?.source === "personalized"
+                    ? "border-state-success-border bg-state-success-soft text-state-success"
+                    : "border-line bg-bg-subtle text-ink-secondary"
+                }`}
+              >
                 {modelInfo?.source === "personalized"
-                  ? `Personalized${modelInfo.num_pairs ? ` · ${modelInfo.num_pairs} pairs` : ""}`
+                  ? `Personalized${
+                      modelInfo.quality_grade ? ` · ${formatQualityGrade(modelInfo.quality_grade)}` : ""
+                    }${
+                      typeof modelInfo.improvement_pct === "number" && modelInfo.improvement_pct > 0
+                        ? ` (+${Math.round(modelInfo.improvement_pct)}%)`
+                        : ""
+                    }${modelInfo.num_pairs ? ` · ${modelInfo.num_pairs} pairs` : ""}`
                   : modelInfo?.source === "bundled"
                     ? "Bundled default · 184 pairs"
                     : "Unavailable"}
               </span>
             </div>
             <p className="font-caption1 text-ink-secondary max-w-xl">
-              <strong>Do I need training?</strong> Not for <strong>Balanced (Geometric)</strong> — it works right away with a quick calibration. If you use <strong>Neural Quality (DeepWarp)</strong>, a 20-second well-lit training pass on your own face noticeably improves eye clarity and realism.
+              <strong>Do I need training?</strong> Not for <strong>Balanced (Geometric)</strong> — it works right away with a quick calibration. For <strong>Neural Quality (DeepWarp)</strong>, guided training auto-calibrates your center gaze, filters blurry/dark frames, and fine-tunes from your eyes so irises stay crisp.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {isTrainingRunning ? (
               <Button
                 variant="secondary"
@@ -859,38 +948,117 @@ export function EyeContactSettingsPanel(): JSX.Element {
               >
                 Cancel
               </Button>
+            ) : modelInfo?.source === "personalized" ? (
+              <>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy || !snapshot?.available || !status?.neural_available}
+                  onClick={() => {
+                    previewActiveRef.current = true;
+                    setPreviewOn(true);
+                    void run(() => window.eave.eyeContact.trainStart({ mode: "append" }));
+                  }}
+                >
+                  <Sparkles size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Add lighting / samples (~18s)
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy || !snapshot?.available || !status?.neural_available}
+                  onClick={() => {
+                    previewActiveRef.current = true;
+                    setPreviewOn(true);
+                    void run(() => window.eave.eyeContact.trainStart({ mode: "standard" }));
+                  }}
+                >
+                  Retrain (~30s)
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void run(() => window.eave.eyeContact.trainResetModel())}
+                >
+                  <RotateCcw size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Reset
+                </Button>
+              </>
             ) : (
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={busy || !snapshot?.available || !status?.neural_available}
-                onClick={() => {
-                  previewActiveRef.current = true;
-                  setPreviewOn(true);
-                  void run(() => window.eave.eyeContact.trainStart());
-                }}
-              >
-                <Sparkles size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
-                Train personal model (~20s)
-              </Button>
-            )}
-            {modelInfo?.source === "personalized" && !isTrainingRunning && (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={() => void run(() => window.eave.eyeContact.trainResetModel())}
-              >
-                <RotateCcw size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
-                Reset
-              </Button>
+              <>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy || !snapshot?.available || !status?.neural_available}
+                  onClick={() => {
+                    previewActiveRef.current = true;
+                    setPreviewOn(true);
+                    void run(() => window.eave.eyeContact.trainStart({ mode: "standard" }));
+                  }}
+                >
+                  <Sparkles size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Train personal model (~30s)
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy || !snapshot?.available || !status?.neural_available}
+                  onClick={() => {
+                    previewActiveRef.current = true;
+                    setPreviewOn(true);
+                    void run(() => window.eave.eyeContact.trainStart({ mode: "quick" }));
+                  }}
+                >
+                  Quick (~18s)
+                </Button>
+              </>
             )}
           </div>
         </div>
 
+        {modelInfo?.source === "personalized" &&
+          !isTrainingRunning &&
+          (typeof modelInfo.improvement_pct === "number" ||
+            typeof modelInfo.sharpness_ratio === "number" ||
+            modelInfo.coverage) && (
+            <div className="border-t border-line-subtle pt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 font-caption1">
+              <div className="rounded-md bg-bg-subtle border border-line-subtle px-3 py-2">
+                <div className="text-ink-muted">Quality</div>
+                <div className="mt-0.5 font-medium text-ink-primary">
+                  {modelInfo.quality_grade ? formatQualityGrade(modelInfo.quality_grade) : "Trained"}
+                </div>
+              </div>
+              <div className="rounded-md bg-bg-subtle border border-line-subtle px-3 py-2">
+                <div className="text-ink-muted">Clarity gain</div>
+                <div className="mt-0.5 font-mono text-ink-primary">
+                  {typeof modelInfo.improvement_pct === "number"
+                    ? `+${modelInfo.improvement_pct.toFixed(1)}%`
+                    : "—"}
+                </div>
+              </div>
+              <div className="rounded-md bg-bg-subtle border border-line-subtle px-3 py-2">
+                <div className="text-ink-muted">Sharpness</div>
+                <div className="mt-0.5 font-mono text-ink-primary">
+                  {typeof modelInfo.sharpness_ratio === "number"
+                    ? `${Math.round(modelInfo.sharpness_ratio * 100)}%`
+                    : "—"}
+                </div>
+              </div>
+              <div className="rounded-md bg-bg-subtle border border-line-subtle px-3 py-2">
+                <div className="text-ink-muted">Directions</div>
+                <div className="mt-0.5 font-mono text-ink-primary">
+                  {modelInfo.coverage
+                    ? `${COVERAGE_ITEMS.filter(([k]) => (modelInfo.coverage?.[k] ?? 0) > 0).length}/5 covered`
+                    : "—"}
+                </div>
+              </div>
+            </div>
+          )}
+
         {training && training.phase !== "idle" && (
           <div className="space-y-1.5 border-t border-line-subtle pt-3">
-            <div className="flex items-center justify-between font-caption1">
+            <div className="flex items-center justify-between gap-2 font-caption1">
               <span
                 className={
                   training.phase === "error"

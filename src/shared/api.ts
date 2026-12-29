@@ -49,6 +49,7 @@ import type {
   EyeContactPreviewFrame,
   EyeContactPreviewOptions,
   EyeContactStateSnapshot,
+  EyeContactTrainingMode,
   EyeContactTrainingProgress,
 } from "./eyeContact";
 import type {
@@ -253,7 +254,7 @@ export interface EaveApi {
       enabled: boolean,
       opts?: EyeContactPreviewOptions,
     ) => Promise<EyeContactOperationResult>;
-    trainStart: () => Promise<EyeContactOperationResult>;
+    trainStart: (opts?: { mode?: EyeContactTrainingMode }) => Promise<EyeContactOperationResult>;
     trainCancel: () => Promise<EyeContactOperationResult>;
     trainResetModel: () => Promise<EyeContactOperationResult>;
     onStatusChanged: (cb: (snapshot: EyeContactStateSnapshot) => void) => () => void;

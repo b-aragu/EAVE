@@ -22,6 +22,8 @@ import {
   type EyeContactSettings,
   type EyeContactStateSnapshot,
   type EyeContactStatus,
+  type EyeContactTrainingCoverage,
+  type EyeContactTrainingMode,
   type EyeContactTrainingProgress,
 } from "../../shared/eyeContact";
 import { sanitizeErrorText } from "../../shared/feedback";
@@ -648,19 +650,63 @@ export class EyeContactManager {
         }
 
         if (msg.event === "training_progress" && typeof msg.phase === "string") {
+          const rawCov = msg.coverage && typeof msg.coverage === "object" ? (msg.coverage as Record<string, unknown>) : null;
+          const coverage: EyeContactTrainingCoverage | undefined = rawCov
+            ? {
+                center: typeof rawCov.center === "number" ? rawCov.center : 0,
+                left: typeof rawCov.left === "number" ? rawCov.left : 0,
+                right: typeof rawCov.right === "number" ? rawCov.right : 0,
+                up: typeof rawCov.up === "number" ? rawCov.up : 0,
+                down: typeof rawCov.down === "number" ? rawCov.down : 0,
+              }
+            : undefined;
+          const rawTarget = msg.target && typeof msg.target === "object" ? (msg.target as Record<string, unknown>) : null;
+          const target =
+            rawTarget && typeof rawTarget.x === "number" && typeof rawTarget.y === "number"
+              ? { x: rawTarget.x, y: rawTarget.y }
+              : undefined;
+          const rawCal =
+            msg.calibration_offset && typeof msg.calibration_offset === "object"
+              ? (msg.calibration_offset as Record<string, unknown>)
+              : null;
+          const calibrationOffset =
+            rawCal && typeof rawCal.yaw === "number" && typeof rawCal.pitch === "number"
+              ? { yaw: rawCal.yaw, pitch: rawCal.pitch }
+              : undefined;
+          const rawGrade = msg.quality_grade;
+          const qualityGrade =
+            rawGrade === "excellent" || rawGrade === "good" || rawGrade === "fair"
+              ? rawGrade
+              : undefined;
+
           const progress: EyeContactTrainingProgress = {
             phase: msg.phase as EyeContactTrainingProgress["phase"],
             progress: typeof msg.progress === "number" ? msg.progress : 0,
             message: typeof msg.message === "string" ? msg.message : "",
             ...(typeof msg.step === "string" ? { step: msg.step } : {}),
+            ...(typeof msg.step_index === "number" ? { step_index: msg.step_index } : {}),
+            ...(typeof msg.total_steps === "number" ? { total_steps: msg.total_steps } : {}),
+            ...(target ? { target } : {}),
             ...(typeof msg.remaining_s === "number" ? { remaining_s: msg.remaining_s } : {}),
             ...(typeof msg.pairs === "number" ? { pairs: msg.pairs } : {}),
+            ...(coverage ? { coverage } : {}),
+            ...(typeof msg.quality_hint === "string" ? { quality_hint: msg.quality_hint } : {}),
+            ...(typeof msg.epoch === "number" ? { epoch: msg.epoch } : {}),
+            ...(typeof msg.total_epochs === "number" ? { total_epochs: msg.total_epochs } : {}),
             ...(typeof msg.val_loss === "number" ? { val_loss: msg.val_loss } : {}),
             ...(typeof msg.baseline_loss === "number" ? { baseline_loss: msg.baseline_loss } : {}),
+            ...(typeof msg.improvement_pct === "number" ? { improvement_pct: msg.improvement_pct } : {}),
+            ...(typeof msg.sharpness_ratio === "number" ? { sharpness_ratio: msg.sharpness_ratio } : {}),
+            ...(qualityGrade ? { quality_grade: qualityGrade } : {}),
+            ...(calibrationOffset ? { calibration_offset: calibrationOffset } : {}),
           };
           this.emitTraining(progress);
           if (progress.phase === "completed") {
-            this.persistPatch({ mode: "neural" });
+            const patch: Partial<EyeContactSettings> = { mode: "neural" };
+            if (calibrationOffset) {
+              patch.calibrationOffset = calibrationOffset;
+            }
+            this.persistPatch(patch);
             this.emit();
           } else if (progress.phase === "cancelled" || progress.phase === "error") {
             this.emit();
@@ -1049,9 +1095,13 @@ export class EyeContactManager {
     return { ...res, snapshot: this.getSnapshot() };
   }
 
-  public async trainStart(): Promise<EyeContactOperationResult> {
+  public async trainStart(opts?: {
+    mode?: EyeContactTrainingMode;
+  }): Promise<EyeContactOperationResult> {
     this.previewActive = true;
-    const res = await this.call("train_start", {}, true);
+    const mode: EyeContactTrainingMode =
+      opts?.mode === "quick" || opts?.mode === "append" ? opts.mode : "standard";
+    const res = await this.call("train_start", { mode }, true);
     if (!res.ok) {
       this.emitTraining({
         phase: "error",

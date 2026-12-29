@@ -2297,9 +2297,16 @@ export function registerIpc(): void {
     }
     return eyeContactManager.setPreview(b, opts);
   });
-  ipcMain.handle(IPC.eyeContactTrainStart, (e) => {
+  ipcMain.handle(IPC.eyeContactTrainStart, (e, rawOpts?: unknown) => {
     assertTrustedSender(e, ["control"]);
-    return eyeContactManager.trainStart();
+    let mode: "quick" | "standard" | "append" = "standard";
+    if (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
+      const rawMode = (rawOpts as Record<string, unknown>).mode;
+      if (rawMode === "quick" || rawMode === "standard" || rawMode === "append") {
+        mode = rawMode;
+      }
+    }
+    return eyeContactManager.trainStart({ mode });
   });
   ipcMain.handle(IPC.eyeContactTrainCancel, (e) => {
     assertTrustedSender(e, ["control"]);

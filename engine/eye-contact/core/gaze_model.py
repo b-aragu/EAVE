@@ -136,13 +136,14 @@ class GazeCorrectionNet(nn.Module):
             self._grid_cache[key] = grid
         return grid.expand(b, -1, -1, -1)
 
-    def forward(self, x, offset):
+    def forward(self, x, offset, return_aux=False):
         """
         Args:
             x: (B, 3, 64, 64) eye patch
             offset: (B, 2) normalized gaze offset [offset_x, offset_y]
+            return_aux: when True, return (corrected, flow, delta) for training regularizers
         Returns:
-            corrected: (B, 3, 64, 64) corrected eye patch
+            corrected: (B, 3, 64, 64) corrected eye patch (or tuple if return_aux=True)
         """
         # Encoder
         e1 = self.enc1(x)
@@ -177,54 +178,128 @@ class GazeCorrectionNet(nn.Module):
             warped = F.grid_sample(
                 x, grid + flow, mode="bilinear", padding_mode="border", align_corners=True
             )
-            return warped + delta
+            corrected = warped + delta
+            if return_aux:
+                return corrected, flow, delta
+            return corrected
 
         # Legacy residual mode (backwards-compatible with older checkpoints)
         residual = self.out_conv(d1)
-        return x + residual
+        corrected = x + residual
+        if return_aux:
+            return corrected, None, residual
+        return corrected
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
 
-def compute_gaze_loss(pred, target, inputs):
-    """Change-aware L1 + gradient loss so the network learns real iris shifts.
+def compute_gaze_loss(pred, target, inputs, flow=None, delta=None):
+    """Sharper Charbonnier + skin-anchor + eye-focused gradient + warp-regularized loss.
 
     In a 64x64 eye patch ~85% of pixels are static skin/eyelid. Plain L1 loss
-    rewards predicting zero residual (identity). Weighting changed eye pixels
-    strongly forces the model to actually relocate the iris and fill sclera.
+    rewards predicting zero residual (identity) or blurring skin via RGB delta.
+    Combining Charbonnier loss on changed iris/sclera pixels with a skin-identity
+    anchor, eye-focused edge loss, flow TV smoothness, and delta sparsity forces
+    DeepWarp to relocate the real crisp iris instead of painting blurry pixels.
     """
-    diff_abs = torch.abs(pred - target)
     change_mag = torch.abs(target - inputs).mean(dim=1, keepdim=True)
-    # Weight active eye/iris pixels up to 10x higher than static skin pixels
-    weights = 1.0 + 9.0 * (change_mag > 0.015).float()
-    weighted_l1 = (diff_abs * weights).mean()
+    eye_mask = (change_mag > 0.015).float()
+    static_mask = 1.0 - eye_mask
 
-    # Gradient (edge) loss preserves crisp iris borders & catchlights
+    # Charbonnier (smooth L1) error: robust to sensor noise, sharp near zero
+    charbonnier = torch.sqrt((pred - target) ** 2 + 1e-6)
+    weights = 1.0 + 9.0 * eye_mask
+    weighted_charb = (charbonnier * weights).mean()
+
+    # Skin-identity anchor: keep surrounding eyelids/skin/lashes identical to input
+    skin_anchor = (torch.abs(pred - inputs) * static_mask).mean()
+
+    # Eye-focused gradient (edge) loss preserves crisp iris borders & catchlights
+    grad_w_x = 1.0 + 3.0 * torch.maximum(eye_mask[:, :, :, 1:], eye_mask[:, :, :, :-1])
+    grad_w_y = 1.0 + 3.0 * torch.maximum(eye_mask[:, :, 1:, :], eye_mask[:, :, :-1, :])
     pred_dx = pred[:, :, :, 1:] - pred[:, :, :, :-1]
     pred_dy = pred[:, :, 1:, :] - pred[:, :, :-1, :]
     target_dx = target[:, :, :, 1:] - target[:, :, :, :-1]
     target_dy = target[:, :, 1:, :] - target[:, :, :-1, :]
-    grad_loss = F.l1_loss(pred_dx, target_dx) + F.l1_loss(pred_dy, target_dy)
+    grad_loss = (
+        (torch.abs(pred_dx - target_dx) * grad_w_x).mean()
+        + (torch.abs(pred_dy - target_dy) * grad_w_y).mean()
+    )
 
     # Gentle penalty keeps predictions inside [0, 1] without killing gradients
     range_loss = F.relu(-pred).mean() + F.relu(pred - 1.0).mean()
 
-    return weighted_l1 + 0.5 * grad_loss + 0.2 * range_loss
+    total = weighted_charb + 1.5 * skin_anchor + 0.75 * grad_loss + 0.2 * range_loss
+
+    # DeepWarp flow smoothness (TV) prevents jagged/double-eye warp artifacts
+    if flow is not None:
+        flow_tv = (
+            torch.abs(flow[:, :, 1:, :] - flow[:, :, :-1, :]).mean()
+            + torch.abs(flow[:, 1:, :, :] - flow[:, :-1, :, :]).mean()
+        )
+        total = total + 0.08 * flow_tv
+
+    # Delta sparsity pushes the network to use crisp flow warping over blurry RGB delta
+    if delta is not None:
+        total = total + 0.15 * torch.abs(delta).mean()
+
+    return total
+
+
+def assess_eye_patch_quality(
+    patch_bgr,
+    min_lum=20.0,
+    max_lum=228.0,
+    max_glare_frac=0.14,
+    min_sharpness=14.0,
+    check_sharpness=True,
+):
+    """Evaluate eye patch exposure, glare, and sharpness for training capture.
+
+    Returns (ok: bool, reason: str, metrics: dict) where reason is one of:
+    'ok' | 'too_dark' | 'too_bright' | 'glare' | 'blurry'.
+    """
+    if patch_bgr is None or patch_bgr.size == 0:
+        return False, "too_dark", {"mean_lum": 0.0, "glare_frac": 0.0, "sharpness": 0.0}
+
+    p = patch_bgr.astype("float32")
+    lum = 0.114 * p[:, :, 0] + 0.587 * p[:, :, 1] + 0.299 * p[:, :, 2]
+    mean_lum = float(lum.mean())
+    glare_frac = float((lum > 248.0).mean())
+    sharpness = 0.0
+
+    if check_sharpness:
+        import cv2
+        gray = 0.114 * p[:, :, 0] + 0.587 * p[:, :, 1] + 0.299 * p[:, :, 2]
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+    metrics = {
+        "mean_lum": round(mean_lum, 2),
+        "glare_frac": round(glare_frac, 4),
+        "sharpness": round(sharpness, 2),
+    }
+    if mean_lum < min_lum:
+        return False, "too_dark", metrics
+    if mean_lum > max_lum:
+        return False, "too_bright", metrics
+    if glare_frac > max_glare_frac:
+        return False, "glare", metrics
+    if check_sharpness and sharpness < min_sharpness:
+        return False, "blurry", metrics
+    return True, "ok", metrics
 
 
 def is_valid_eye_exposure(patch_bgr, min_lum=18.0, max_lum=225.0, max_glare_frac=0.15):
     """Reject underexposed, overexposed, or glare-clipped eye patches during dataset creation."""
-    if patch_bgr is None or patch_bgr.size == 0:
-        return False
-    p = patch_bgr.astype("float32")
-    lum = 0.114 * p[:, :, 0] + 0.587 * p[:, :, 1] + 0.299 * p[:, :, 2]
-    mean_lum = float(lum.mean())
-    if mean_lum < min_lum or mean_lum > max_lum:
-        return False
-    if float((lum > 248.0).mean()) > max_glare_frac:
-        return False
-    return True
+    ok, _reason, _metrics = assess_eye_patch_quality(
+        patch_bgr,
+        min_lum=min_lum,
+        max_lum=max_lum,
+        max_glare_frac=max_glare_frac,
+        check_sharpness=False,
+    )
+    return ok
 
 
 class GazeCorrectionDataset:
@@ -236,16 +311,44 @@ class GazeCorrectionDataset:
         self.face_detector = face_detector
         self.eye_corrector = eye_corrector
 
-    def generate_pair(self, frame, eye_data, min_offset=0.0):
-        """Generate (input, corrected, offset) pairs from a single frame."""
+    def generate_pair(
+        self,
+        frame,
+        eye_data,
+        min_offset=0.0,
+        cal_offset=(0.0, 0.0),
+        identity_mode=False,
+        check_sharpness=True,
+        return_reason=False,
+    ):
+        """Generate (input, corrected, offset) pairs from a single frame.
+
+        Args:
+            frame: BGR frame
+            eye_data: landmarks dict from FaceDetector.get_eye_data()
+            min_offset: minimum normalized gaze offset (ignored when identity_mode=True)
+            cal_offset: neutral gaze calibration anchor (yaw, pitch)
+            identity_mode: if True, emit exact identity pairs (offset=[0, 0])
+            check_sharpness: reject motion-blurred patches using Laplacian variance
+            return_reason: if True, return (pairs, quality_reason)
+        """
         import numpy as np
 
         if eye_data.get("is_blinking", False) or float(eye_data.get("eye_ratio", 1.0)) < 0.21:
-            return []
+            return ([], "blink") if return_reason else []
 
         pairs = []
         h, w = frame.shape[:2]
         half = self.PATCH_SIZE // 2
+        cal_x, cal_y = float(cal_offset[0]), float(cal_offset[1])
+        reject_reason = None
+
+        seg_results = None
+        if not identity_mode and getattr(self.eye_corrector, "_segmenter", None) is not None:
+            try:
+                seg_results = self.eye_corrector._segmenter.segment_and_extract(frame, eye_data)
+            except Exception:
+                seg_results = None
 
         for side in ("left", "right"):
             eye = eye_data[f"{side}_eye"]
@@ -254,11 +357,12 @@ class GazeCorrectionDataset:
             eye_width = float(eye["width"])
 
             if eye_width < 15:
+                reject_reason = reject_reason or "eye_too_small"
                 continue
 
-            offset_x = (pupil[0] - socket[0]) / (eye_width + 1e-6)
-            offset_y = (pupil[1] - socket[1]) / (eye_width + 1e-6)
-            if np.hypot(offset_x, offset_y) < min_offset:
+            offset_x = (pupil[0] - socket[0]) / (eye_width + 1e-6) - cal_x
+            offset_y = (pupil[1] - socket[1]) / (eye_width + 1e-6) - cal_y
+            if not identity_mode and np.hypot(offset_x, offset_y) < min_offset:
                 continue
 
             # Extract 64x64 patch centered on eye center
@@ -269,23 +373,35 @@ class GazeCorrectionDataset:
             y1 = y0 + self.PATCH_SIZE
 
             if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
+                reject_reason = reject_reason or "out_of_frame"
                 continue
 
             input_patch = frame[y0:y1, x0:x1].copy()
-            if not is_valid_eye_exposure(input_patch):
+            ok_q, reason_q, _metrics = assess_eye_patch_quality(
+                input_patch, check_sharpness=check_sharpness
+            )
+            if not ok_q:
+                reject_reason = reject_reason or reason_q
                 continue
 
-            # Reset EMA so consecutive frames/eyes never bleed into targets
-            if hasattr(self.eye_corrector, "reset"):
-                self.eye_corrector.reset()
-            corrected_frame = self.eye_corrector._transplant_iris(
-                frame.copy(), eye_data, side, cal_offset=(0.0, 0.0)
-            )
-            target_patch = corrected_frame[y0:y1, x0:x1].copy()
+            if identity_mode:
+                target_patch = input_patch.copy()
+                offset = np.array([0.0, 0.0], dtype=np.float32)
+            else:
+                # Reset EMA so consecutive frames/eyes never bleed into targets
+                if hasattr(self.eye_corrector, "reset"):
+                    self.eye_corrector.reset()
+                side_seg = seg_results.get(side) if seg_results else None
+                corrected_frame = self.eye_corrector._transplant_iris(
+                    frame.copy(), eye_data, side, cal_offset=cal_offset, seg_result=side_seg
+                )
+                target_patch = corrected_frame[y0:y1, x0:x1].copy()
+                offset = np.array([offset_x, offset_y], dtype=np.float32)
 
-            offset = np.array([offset_x, offset_y], dtype=np.float32)
             pairs.append((input_patch, target_patch, offset))
 
+        if return_reason:
+            return pairs, ("ok" if pairs else (reject_reason or "ok"))
         return pairs
 
     def generate_from_video(self, video_path, max_frames=1000, min_offset=0.0):

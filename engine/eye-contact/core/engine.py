@@ -169,12 +169,34 @@ class GazeEngine:
             from core.trainer import read_model_meta_sidecar
             meta = read_model_meta_sidecar(path)
             if meta:
-                for key in ("num_pairs", "val_loss", "baseline_loss", "trained_at"):
+                for key in (
+                    "num_pairs",
+                    "val_loss",
+                    "baseline_loss",
+                    "improvement_pct",
+                    "sharpness_ratio",
+                    "quality_grade",
+                    "coverage",
+                    "epochs",
+                    "warm_started",
+                    "trained_at",
+                ):
                     if key in meta:
                         info[key] = meta[key]
         elif self.neural_corrector is not None and isinstance(self.neural_corrector.checkpoint_meta, dict):
             meta = self.neural_corrector.checkpoint_meta
-            for key in ("num_pairs", "val_loss", "baseline_loss", "trained_at"):
+            for key in (
+                "num_pairs",
+                "val_loss",
+                "baseline_loss",
+                "improvement_pct",
+                "sharpness_ratio",
+                "quality_grade",
+                "coverage",
+                "epochs",
+                "warm_started",
+                "trained_at",
+            ):
                 if key in meta:
                     info[key] = meta[key]
         return info
@@ -267,7 +289,7 @@ class GazeEngine:
         """Delete user's personalized model & sidecar and revert to bundled default."""
         removed = False
         if self.user_models_dir:
-            for name in ("gaze_correction.pth", "gaze_correction.meta.json"):
+            for name in ("gaze_correction.pth", "gaze_correction.meta.json", "personal_pairs.npz"):
                 target = os.path.join(self.user_models_dir, name)
                 if os.path.isfile(target):
                     try:

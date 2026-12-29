@@ -528,17 +528,24 @@ test("EyeContactManager: training lifecycle emits progress, persists neural mode
   const phases: string[] = [];
   const offTrain = manager.subscribeTraining((progress) => phases.push(progress.phase));
 
-  const startRes = await manager.trainStart();
+  const startRes = await manager.trainStart({ mode: "append" });
   assert.equal(startRes.ok, true);
   assert.equal(manager.getSnapshot().previewActive, true);
+  assert.equal(spawned[0].commands.at(-1)?.cmd, "train_start");
+  assert.equal(spawned[0].commands.at(-1)?.mode, "append");
 
   spawned[0].emitJson({
     event: "training_progress",
     phase: "collecting",
     progress: 0.25,
-    step: "Look straight at your camera",
+    step: "Follow the dot — look LEFT",
+    step_index: 2,
+    total_steps: 6,
+    target: { x: 0.08, y: 0.5 },
+    quality_hint: "ok",
+    coverage: { center: 20, left: 10, right: 0, up: 0, down: 0 },
     remaining_s: 3.0,
-    pairs: 24,
+    pairs: 30,
     message: "Collecting gaze samples…",
   });
   spawned[0].emitJson({
@@ -546,6 +553,8 @@ test("EyeContactManager: training lifecycle emits progress, persists neural mode
     phase: "training",
     progress: 0.85,
     pairs: 120,
+    epoch: 20,
+    total_epochs: 35,
     message: "Fine-tuning personal model…",
   });
   spawned[0].emitJson({
@@ -555,13 +564,23 @@ test("EyeContactManager: training lifecycle emits progress, persists neural mode
     pairs: 120,
     val_loss: 0.012,
     baseline_loss: 0.025,
+    improvement_pct: 52.0,
+    sharpness_ratio: 0.88,
+    quality_grade: "excellent",
+    coverage: { center: 24, left: 24, right: 24, up: 24, down: 24 },
+    calibration_offset: { yaw: 0.04, pitch: -0.02 },
     message: "Personal neural model ready.",
   });
   await new Promise((r) => setTimeout(r, 15));
 
   assert.deepEqual(phases, ["collecting", "training", "completed"]);
   assert.equal(savedSettings.mode, "neural", "completed training should persist mode=neural");
+  assert.deepEqual(savedSettings.calibrationOffset, { yaw: 0.04, pitch: -0.02 });
   assert.equal(manager.getSnapshot().training?.phase, "completed");
+  assert.equal(manager.getSnapshot().training?.quality_grade, "excellent");
+  assert.equal(manager.getSnapshot().training?.improvement_pct, 52.0);
+  assert.equal(manager.getSnapshot().training?.sharpness_ratio, 0.88);
+  assert.equal(manager.getSnapshot().training?.coverage?.center, 24);
 
   const cancelRes = await manager.trainCancel();
   assert.equal(cancelRes.ok, true);

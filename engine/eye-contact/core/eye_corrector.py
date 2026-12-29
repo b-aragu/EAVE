@@ -320,9 +320,13 @@ class EyeCorrector:
         dy = float(local_dst[1] - local_src[1])
         M = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
 
-        shifted_iris = cv2.warpAffine(
-            roi.astype(np.float32), M, (roi_w, roi_h),
-            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        shifted_iris = np.clip(
+            cv2.warpAffine(
+                roi.astype(np.float32), M, (roi_w, roi_h),
+                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            ),
+            0.0,
+            255.0,
         )
         shifted_alpha = cv2.warpAffine(
             iris_alpha_src, M, (roi_w, roi_h),

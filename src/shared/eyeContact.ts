@@ -10,11 +10,28 @@ export type EyeContactWakeReason =
   | "preview"
   | null;
 
+export type EyeContactTrainingMode = "quick" | "standard" | "append";
+export type EyeContactQualityGrade = "excellent" | "good" | "fair";
+
+export interface EyeContactTrainingCoverage {
+  center: number;
+  left: number;
+  right: number;
+  up: number;
+  down: number;
+}
+
 export interface EyeContactModelInfo {
   source: "personalized" | "bundled" | "missing";
   num_pairs?: number;
   val_loss?: number;
   baseline_loss?: number;
+  improvement_pct?: number;
+  sharpness_ratio?: number;
+  quality_grade?: EyeContactQualityGrade;
+  coverage?: EyeContactTrainingCoverage;
+  epochs?: number;
+  warm_started?: boolean;
   trained_at?: number;
 }
 
@@ -43,12 +60,23 @@ export interface EyeContactPreviewFrame {
 export interface EyeContactTrainingProgress {
   phase: "idle" | "collecting" | "training" | "completed" | "cancelled" | "error";
   step?: string;
+  step_index?: number;
+  total_steps?: number;
+  target?: { x: number; y: number };
   remaining_s?: number;
   pairs?: number;
+  coverage?: EyeContactTrainingCoverage;
+  quality_hint?: string;
+  epoch?: number;
+  total_epochs?: number;
   progress: number;
   message: string;
   val_loss?: number;
   baseline_loss?: number;
+  improvement_pct?: number;
+  sharpness_ratio?: number;
+  quality_grade?: EyeContactQualityGrade;
+  calibration_offset?: EyeContactCalibrationOffset;
 }
 export type EyeContactConnectionState =
   | "disconnected"

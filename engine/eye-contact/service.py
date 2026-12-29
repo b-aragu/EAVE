@@ -282,6 +282,11 @@ class EngineService:
         self._train_cancel_event = threading.Event()
         self._train_thread = None
         self._train_pairs = []
+        self._train_step_pairs = 0
+        self._train_step_identity = False
+        self._train_cal_samples = []
+        self._train_cal_offset = (0.0, 0.0)
+        self._train_quality_hint = "ok"
         self._train_dataset = None
         self._last_train_sample_t = 0.0
 
@@ -439,18 +444,45 @@ class EngineService:
                     sample_for_train = None
                     if self._training_collecting:
                         now_s = time.perf_counter()
-                        if (now_s - self._last_train_sample_t) >= 0.10:
+                        if (now_s - self._last_train_sample_t) >= 0.083:  # ~12 Hz sampling
                             self._last_train_sample_t = now_s
                             sample_for_train = frame.copy()
                     corrected, eye_data, gaze_info, _ = self.engine.process_frame(frame)
                     if self.engine.virtcam_active:
                         self.engine.send_virtcam(corrected)
-                    if sample_for_train is not None and eye_data is not None and self._train_dataset is not None:
-                        try:
-                            for inp_p, tgt_p, off in self._train_dataset.generate_pair(sample_for_train, eye_data, min_offset=0.0):
-                                self._train_pairs.append({"input": inp_p, "target": tgt_p, "offset": off})
-                        except Exception:
-                            pass
+                    if sample_for_train is not None and self._train_dataset is not None:
+                        if eye_data is None:
+                            self._train_quality_hint = "no_face"
+                        else:
+                            try:
+                                from core.trainer import is_near_duplicate_pair
+                                is_id = bool(self._train_step_identity)
+                                cal_off = (0.0, 0.0) if is_id else self._train_cal_offset
+                                new_items, q_reason = self._train_dataset.generate_pair(
+                                    sample_for_train,
+                                    eye_data,
+                                    min_offset=0.0,
+                                    cal_offset=cal_off,
+                                    identity_mode=is_id,
+                                    check_sharpness=True,
+                                    return_reason=True,
+                                )
+                                self._train_quality_hint = q_reason
+                                if new_items and is_id and not eye_data.get("is_blinking", False):
+                                    for side in ("left", "right"):
+                                        eye = eye_data[f"{side}_eye"]
+                                        ew = float(eye["width"])
+                                        if ew >= 15.0:
+                                            ox = (float(eye["iris"][0]) - float(eye["center"][0])) / (ew + 1e-6)
+                                            oy = (float(eye["iris"][1]) - float(eye["center"][1])) / (ew + 1e-6)
+                                            self._train_cal_samples.append((ox, oy))
+                                for inp_p, tgt_p, off in new_items:
+                                    candidate = {"input": inp_p, "target": tgt_p, "offset": off}
+                                    if not is_near_duplicate_pair(candidate, self._train_pairs):
+                                        self._train_pairs.append(candidate)
+                                        self._train_step_pairs += 1
+                            except Exception:
+                                pass
                     if self._preview_enabled:
                         now_p = time.perf_counter()
                         min_dt = 1.0 / max(4, int(self._preview_fps))
@@ -506,19 +538,35 @@ class EngineService:
             },
         }
 
-    def _start_training_locked(self):
+    def _start_training_locked(self, mode="standard"):
         if self._training_active:
             return False, "Training is already running."
         from core.engine import HAS_TORCH
         if not HAS_TORCH:
             return False, "PyTorch is required for personal model training."
 
+        if mode not in ("quick", "standard", "append"):
+            mode = "standard"
+
         from core.eye_corrector import EyeCorrector
         from core.gaze_model import GazeCorrectionDataset
+        from core.trainer import (
+            personal_pairs_path,
+            summarize_coverage,
+            train_personal_gaze_model,
+        )
 
-        clean_corrector = EyeCorrector(strength=1.0, amplification=1.0, smoothing=0.0)
+        clean_corrector = EyeCorrector(strength=1.0, amplification=1.0, smoothing=0.0, segmenter=None)
         self._train_dataset = GazeCorrectionDataset(self.engine.face_detector, clean_corrector)
         self._train_pairs = []
+        self._train_step_pairs = 0
+        self._train_step_identity = False
+        self._train_cal_samples = []
+        self._train_cal_offset = (
+            float(self.engine.gaze_estimator.calibration_offset_yaw),
+            float(self.engine.gaze_estimator.calibration_offset_pitch),
+        )
+        self._train_quality_hint = "ok"
         self._train_cancel_event.clear()
         self._training_active = True
         self._training_collecting = False
@@ -537,19 +585,45 @@ class EngineService:
                 self._wake_reason = "preview"
             self._start_capture()
 
-        directions = [
-            ("Look LEFT", 4.0),
-            ("Look RIGHT", 4.0),
-            ("Look UP", 3.0),
-            ("Look DOWN", 3.0),
-            ("Look straight at camera", 2.0),
-            ("Move head slowly while glancing at camera", 4.0),
-        ]
+        # (key, label, target_x, target_y, pair_quota, max_duration_s)
+        if mode == "standard":
+            directions = [
+                ("center", "Look straight at your webcam lens", 0.50, 0.08, 28, 4.0),
+                ("left", "Follow the dot — look LEFT", 0.08, 0.50, 32, 5.0),
+                ("right", "Follow the dot — look RIGHT", 0.92, 0.50, 32, 5.0),
+                ("up", "Follow the dot — look UP", 0.50, 0.14, 28, 4.5),
+                ("down", "Follow the dot — look DOWN", 0.50, 0.88, 28, 4.5),
+                ("sweep", "Turn head gently while watching the dot", 0.50, 0.32, 32, 5.0),
+            ]
+            max_epochs = 35
+        else:
+            directions = [
+                ("center", "Look straight at your webcam lens", 0.50, 0.08, 18, 2.8),
+                ("left", "Follow the dot — look LEFT", 0.08, 0.50, 22, 3.2),
+                ("right", "Follow the dot — look RIGHT", 0.92, 0.50, 22, 3.2),
+                ("up", "Follow the dot — look UP", 0.50, 0.14, 18, 2.8),
+                ("down", "Follow the dot — look DOWN", 0.50, 0.88, 18, 2.8),
+                ("sweep", "Turn head gently while watching the dot", 0.50, 0.32, 20, 3.2),
+            ]
+            max_epochs = 25 if mode == "quick" else 35
 
         def _worker():
+            auto_cal_applied = None
             try:
+                # Best-effort lazy segmenter load in worker so train_start IPC stays instant
+                try:
+                    seg = self.engine._ensure_segmenter_loaded()
+                    if seg is not None:
+                        with self._lock:
+                            if self._train_dataset is not None:
+                                self._train_dataset.eye_corrector._segmenter = seg
+                except Exception:
+                    pass
+
                 total_steps = len(directions)
-                for idx, (label, duration) in enumerate(directions):
+                settle_s = 0.55
+
+                for idx, (step_key, label, tx, ty, quota, duration) in enumerate(directions):
                     if self._train_cancel_event.is_set() or not self._running:
                         _emit({
                             "event": "training_progress",
@@ -558,9 +632,45 @@ class EngineService:
                             "message": "Training cancelled.",
                         })
                         return
+
+                    # 0.55s settle pause: move dot first without sampling mid-saccade blur
+                    with self._lock:
+                        self._training_collecting = False
+                        self._train_step_pairs = 0
+                        self._train_step_identity = step_key == "center"
+                        n_pairs = len(self._train_pairs)
+                        cov = summarize_coverage(self._train_pairs)
+                        q_hint = self._train_quality_hint
+                    settle_end = time.perf_counter() + settle_s
+                    while time.perf_counter() < settle_end:
+                        if self._train_cancel_event.is_set() or not self._running:
+                            _emit({
+                                "event": "training_progress",
+                                "phase": "cancelled",
+                                "progress": 0,
+                                "message": "Training cancelled.",
+                            })
+                            return
+                        _emit({
+                            "event": "training_progress",
+                            "phase": "collecting",
+                            "step": label,
+                            "step_index": idx + 1,
+                            "total_steps": total_steps,
+                            "target": {"x": tx, "y": ty},
+                            "remaining_s": round(duration, 1),
+                            "pairs": n_pairs,
+                            "coverage": cov,
+                            "quality_hint": q_hint,
+                            "progress": min(40, int(round((idx / float(total_steps)) * 40))),
+                            "message": f"Step {idx + 1}/{total_steps} · {label}",
+                        })
+                        time.sleep(0.18)
+
                     with self._lock:
                         self._training_collecting = True
-                    end_t = time.perf_counter() + duration
+                    start_t = time.perf_counter()
+                    end_t = start_t + duration
                     while time.perf_counter() < end_t:
                         if self._train_cancel_event.is_set() or not self._running:
                             with self._lock:
@@ -572,33 +682,66 @@ class EngineService:
                                 "message": "Training cancelled.",
                             })
                             return
+                        elapsed = time.perf_counter() - start_t
                         rem = max(0.0, end_t - time.perf_counter())
-                        step_frac = (duration - rem) / max(0.1, duration)
-                        pct = int(round(((idx + step_frac) / total_steps) * 40))
+                        cur_tx = tx
+                        if step_key == "sweep":
+                            import math
+                            phase = (elapsed / max(0.1, duration)) * 2.0 * math.pi
+                            cur_tx = round(0.50 + 0.24 * math.sin(phase), 3)
                         with self._lock:
                             n_pairs = len(self._train_pairs)
+                            step_pairs = self._train_step_pairs
+                            cov = summarize_coverage(self._train_pairs)
+                            q_hint = self._train_quality_hint
+                        step_frac = max(
+                            elapsed / max(0.1, duration),
+                            min(1.0, step_pairs / float(max(1, quota))),
+                        )
+                        pct = int(round(((idx + min(1.0, step_frac)) / total_steps) * 40))
                         _emit({
                             "event": "training_progress",
                             "phase": "collecting",
                             "step": label,
+                            "step_index": idx + 1,
+                            "total_steps": total_steps,
+                            "target": {"x": cur_tx, "y": ty},
                             "remaining_s": round(rem, 1),
                             "pairs": n_pairs,
+                            "coverage": cov,
+                            "quality_hint": q_hint,
                             "progress": min(40, pct),
-                            "message": f"{label} ({int(round(rem))}s) · {n_pairs} eye pairs",
+                            "message": f"Step {idx + 1}/{total_steps} · {label} ({max(1, int(round(rem)))}s)",
                         })
-                        time.sleep(0.25)
+                        if step_pairs >= quota and elapsed >= 1.2:
+                            break
+                        time.sleep(0.20)
+
                     with self._lock:
                         self._training_collecting = False
+                        # Apply auto-calibration learned from clean neutral Step 1 samples
+                        if step_key == "center" and len(self._train_cal_samples) >= 6:
+                            arr = self._np.asarray(self._train_cal_samples, dtype=self._np.float32)
+                            yaw = float(self._np.clip(self._np.median(arr[:, 0]), -0.5, 0.5))
+                            pitch = float(self._np.clip(self._np.median(arr[:, 1]), -0.5, 0.5))
+                            self._train_cal_offset = (yaw, pitch)
+                            self.engine.set_calibration_offset(yaw, pitch)
+                            auto_cal_applied = {"yaw": round(yaw, 6), "pitch": round(pitch, 6)}
 
                 with self._lock:
                     pairs = list(self._train_pairs)
-                if len(pairs) < 40:
+                    cov = summarize_coverage(pairs)
+                user_model_path = str(self.data_dir / "models" / "gaze_correction.pth")
+                dataset_path = personal_pairs_path(user_model_path)
+                min_needed = 20 if (mode == "append" and os.path.isfile(dataset_path)) else 40
+                if len(pairs) < min_needed:
                     _emit({
                         "event": "training_progress",
                         "phase": "error",
                         "pairs": len(pairs),
+                        "coverage": cov,
                         "progress": 0,
-                        "message": f"Only captured {len(pairs)} eye pairs (need 40+). Improve lighting and keep your face centered.",
+                        "message": f"Only captured {len(pairs)} clean eye pairs (need {min_needed}+). Improve front lighting and keep your face centered.",
                     })
                     return
 
@@ -606,18 +749,27 @@ class EngineService:
                     "event": "training_progress",
                     "phase": "training",
                     "pairs": len(pairs),
+                    "coverage": cov,
                     "progress": 42,
-                    "message": f"Training personal model on {len(pairs)} eye pairs…",
+                    "message": f"Fine-tuning personal model on {len(pairs)} eye pairs…",
                 })
 
-                from core.trainer import train_personal_gaze_model
-                user_model_path = str(self.data_dir / "models" / "gaze_correction.pth")
+                bundled_path = str(self.models_dir / "gaze_correction.pth")
+                if mode == "append" and os.path.isfile(user_model_path):
+                    init_path = user_model_path
+                elif os.path.isfile(bundled_path):
+                    init_path = bundled_path
+                else:
+                    init_path = None
 
                 def _on_epoch(ep, total_ep, val_loss, pct):
                     _emit({
                         "event": "training_progress",
                         "phase": "training",
                         "pairs": len(pairs),
+                        "coverage": cov,
+                        "epoch": ep,
+                        "total_epochs": total_ep,
                         "progress": 40 + int(round(pct * 0.58)),
                         "val_loss": round(val_loss, 5),
                         "message": f"Epoch {ep}/{total_ep} · loss {val_loss:.4f}",
@@ -627,12 +779,15 @@ class EngineService:
                     res = train_personal_gaze_model(
                         pairs=pairs,
                         model_path=user_model_path,
-                        epochs=25,
+                        epochs=max_epochs,
                         batch_size=16,
-                        lr=2.5e-3,
+                        lr=None,
                         num_threads=2,
                         cancel_event=self._train_cancel_event,
                         progress_cb=_on_epoch,
+                        init_model_path=init_path,
+                        dataset_path=dataset_path,
+                        append_existing=(mode == "append"),
                     )
 
                 if res.get("cancelled"):
@@ -644,12 +799,26 @@ class EngineService:
                     })
                     return
 
+                if res.get("rejected"):
+                    _emit({
+                        "event": "training_progress",
+                        "phase": "error",
+                        "pairs": res.get("num_pairs", len(pairs)),
+                        "coverage": res.get("coverage", cov),
+                        "val_loss": round(res["val_loss"], 5),
+                        "baseline_loss": round(res["baseline_loss"], 5),
+                        "progress": 0,
+                        "message": res.get("error", "Training did not improve eye clarity enough."),
+                    })
+                    return
+
                 with redirect_stdout(sys.stderr):
                     with self._lock:
                         ok, reload_err = self.engine.reload_neural_model()
                         if ok:
                             self._neural_desired = True
                             self.engine.set_use_neural(True, load_neural_now=False)
+                            self._preview_compare = True
                         status = self._status_payload()
 
                 if not ok:
@@ -661,15 +830,26 @@ class EngineService:
                     })
                     return
 
-                _emit({
+                grade_label = str(res.get("quality_grade", "good")).capitalize()
+                gain = res.get("improvement_pct", 0.0)
+                completed_payload = {
                     "event": "training_progress",
                     "phase": "completed",
                     "pairs": res["num_pairs"],
+                    "coverage": res.get("coverage", cov),
                     "progress": 100,
+                    "epoch": res.get("epochs", max_epochs),
+                    "total_epochs": max_epochs,
                     "val_loss": round(res["val_loss"], 5),
                     "baseline_loss": round(res["baseline_loss"], 5),
-                    "message": f"Personal model ready ({res['num_pairs']} pairs). Switched to Neural mode.",
-                })
+                    "improvement_pct": gain,
+                    "sharpness_ratio": res.get("sharpness_ratio"),
+                    "quality_grade": res.get("quality_grade"),
+                    "message": f"Personal model ready ({grade_label}, +{gain:.0f}% clarity gain on {res['num_pairs']} pairs). Compare view enabled.",
+                }
+                if auto_cal_applied is not None:
+                    completed_payload["calibration_offset"] = auto_cal_applied
+                _emit(completed_payload)
                 _emit({"event": "metrics", "data": status})
             except Exception as e:
                 _emit({
@@ -682,7 +862,9 @@ class EngineService:
                 with self._lock:
                     self._training_collecting = False
                     self._training_active = False
+                    self._train_step_identity = False
                     self._train_pairs = []
+                    self._train_cal_samples = []
                     self._train_dataset = None
 
         self._train_thread = threading.Thread(target=_worker, daemon=True)
@@ -1243,10 +1425,13 @@ class EngineService:
                     self.engine.profiler.set_enabled(bool(msg.get("enabled", False)))
                     resp["profiler_enabled"] = self.engine.profiler.enabled
                 elif cmd == "train_start":
-                    ok, err = self._start_training_locked()
+                    raw_mode = str(msg.get("mode", "standard"))
+                    mode = raw_mode if raw_mode in ("quick", "standard", "append") else "standard"
+                    ok, err = self._start_training_locked(mode=mode)
                     if not ok:
                         return self._err(req_id, "TRAINING_FAILED", err or "Could not start training.")
                     resp["training_active"] = True
+                    resp["mode"] = mode
                     resp["status"] = self._status_payload()
                 elif cmd == "train_cancel":
                     self._train_cancel_event.set()

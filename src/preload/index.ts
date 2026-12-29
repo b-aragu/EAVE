@@ -24,6 +24,7 @@ import type {
   EyeContactPreviewFrame,
   EyeContactPreviewOptions,
   EyeContactStateSnapshot,
+  EyeContactTrainingMode,
   EyeContactTrainingProgress,
 } from "@shared/eyeContact";
 import type {
@@ -142,7 +143,8 @@ const api: EaveApi = {
       ipcRenderer.invoke(IPC.eyeContactSetVirtcam, enabled, device),
     setPreview: (enabled: boolean, opts?: EyeContactPreviewOptions) =>
       ipcRenderer.invoke(IPC.eyeContactSetPreview, enabled, opts),
-    trainStart: () => ipcRenderer.invoke(IPC.eyeContactTrainStart),
+    trainStart: (opts?: { mode?: EyeContactTrainingMode }) =>
+      ipcRenderer.invoke(IPC.eyeContactTrainStart, opts),
     trainCancel: () => ipcRenderer.invoke(IPC.eyeContactTrainCancel),
     trainResetModel: () => ipcRenderer.invoke(IPC.eyeContactTrainResetModel),
     onStatusChanged: (cb) =>
