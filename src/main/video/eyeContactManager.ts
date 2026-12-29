@@ -16,10 +16,13 @@ import {
   type EyeContactOperationResult,
   type EyeContactParamsPatch,
   type EyeContactPreset,
+  type EyeContactPreviewFrame,
+  type EyeContactPreviewOptions,
   type EyeContactRuntimeInfo,
   type EyeContactSettings,
   type EyeContactStateSnapshot,
   type EyeContactStatus,
+  type EyeContactTrainingProgress,
 } from "../../shared/eyeContact";
 import { sanitizeErrorText } from "../../shared/feedback";
 
@@ -251,6 +254,8 @@ export class EyeContactManager {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private listeners = new Set<(snapshot: EyeContactStateSnapshot) => void>();
+  private previewListeners = new Set<(frame: EyeContactPreviewFrame) => void>();
+  private trainingListeners = new Set<(progress: EyeContactTrainingProgress) => void>();
   private readyPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -262,6 +267,8 @@ export class EyeContactManager {
   private desiredActive = false;
   private desiredSessionActive = false;
   private modelLoading = false;
+  private previewActive = false;
+  private training: EyeContactTrainingProgress | null = null;
   private connectionState: EyeContactConnectionState = "disconnected";
   private engineVersion: string | undefined;
   private lastError: string | null = null;
@@ -334,6 +341,8 @@ export class EyeContactManager {
       lastError: this.lastError,
       lastErrorCode: this.lastErrorCode,
       modelLoading: this.modelLoading,
+      previewActive: this.previewActive,
+      training: this.training,
       recoveryAttempt: this.recoveryAttempt,
       maxRecoveryAttempts: this.maxRecoveryAttempts,
       runtimeInfo: this.buildRuntimeInfo(paths),
@@ -366,6 +375,41 @@ export class EyeContactManager {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  public subscribePreview(listener: (frame: EyeContactPreviewFrame) => void): () => void {
+    this.previewListeners.add(listener);
+    return () => {
+      this.previewListeners.delete(listener);
+    };
+  }
+
+  public subscribeTraining(listener: (progress: EyeContactTrainingProgress) => void): () => void {
+    this.trainingListeners.add(listener);
+    return () => {
+      this.trainingListeners.delete(listener);
+    };
+  }
+
+  private emitPreview(frame: EyeContactPreviewFrame): void {
+    for (const cb of this.previewListeners) {
+      try {
+        cb(frame);
+      } catch {
+        // Isolate preview subscriber errors.
+      }
+    }
+  }
+
+  private emitTraining(progress: EyeContactTrainingProgress): void {
+    this.training = progress;
+    for (const cb of this.trainingListeners) {
+      try {
+        cb(progress);
+      } catch {
+        // Isolate training subscriber errors.
+      }
+    }
   }
 
   private emit(): void {
@@ -564,6 +608,63 @@ export class EyeContactManager {
                 resolveReady();
               }
             });
+          return;
+        }
+
+        if (msg.event === "preview_frame" && typeof msg.jpeg === "string") {
+          // Dedicated fast path: never spam status listeners, tray, or diagnostics.
+          this.emitPreview({
+            jpeg: msg.jpeg,
+            compare: Boolean(msg.compare),
+            mirror: Boolean(msg.mirror),
+            width: typeof msg.width === "number" ? msg.width : 640,
+            height: typeof msg.height === "number" ? msg.height : 480,
+            gaze:
+              msg.gaze && typeof msg.gaze === "object"
+                ? {
+                    face_detected: Boolean((msg.gaze as Record<string, unknown>).face_detected),
+                    blinking: Boolean((msg.gaze as Record<string, unknown>).blinking),
+                    looking_at_camera: Boolean(
+                      (msg.gaze as Record<string, unknown>).looking_at_camera,
+                    ),
+                    yaw:
+                      typeof (msg.gaze as Record<string, unknown>).yaw === "number"
+                        ? ((msg.gaze as Record<string, unknown>).yaw as number)
+                        : 0,
+                    pitch:
+                      typeof (msg.gaze as Record<string, unknown>).pitch === "number"
+                        ? ((msg.gaze as Record<string, unknown>).pitch as number)
+                        : 0,
+                  }
+                : {
+                    face_detected: false,
+                    blinking: false,
+                    looking_at_camera: false,
+                    yaw: 0,
+                    pitch: 0,
+                  },
+          });
+          return;
+        }
+
+        if (msg.event === "training_progress" && typeof msg.phase === "string") {
+          const progress: EyeContactTrainingProgress = {
+            phase: msg.phase as EyeContactTrainingProgress["phase"],
+            progress: typeof msg.progress === "number" ? msg.progress : 0,
+            message: typeof msg.message === "string" ? msg.message : "",
+            ...(typeof msg.step === "string" ? { step: msg.step } : {}),
+            ...(typeof msg.remaining_s === "number" ? { remaining_s: msg.remaining_s } : {}),
+            ...(typeof msg.pairs === "number" ? { pairs: msg.pairs } : {}),
+            ...(typeof msg.val_loss === "number" ? { val_loss: msg.val_loss } : {}),
+            ...(typeof msg.baseline_loss === "number" ? { baseline_loss: msg.baseline_loss } : {}),
+          };
+          this.emitTraining(progress);
+          if (progress.phase === "completed") {
+            this.persistPatch({ mode: "neural" });
+            this.emit();
+          } else if (progress.phase === "cancelled" || progress.phase === "error") {
+            this.emit();
+          }
           return;
         }
 
@@ -926,6 +1027,49 @@ export class EyeContactManager {
     return { ...res, snapshot: this.getSnapshot() };
   }
 
+  public async setPreview(
+    enabled: boolean,
+    opts: EyeContactPreviewOptions = {},
+  ): Promise<EyeContactOperationResult> {
+    this.previewActive = enabled;
+    const payload: Record<string, unknown> = {
+      enabled,
+      ...(typeof opts.compare === "boolean" ? { compare: opts.compare } : {}),
+      ...(typeof opts.mirror === "boolean" ? { mirror: opts.mirror } : {}),
+      ...(typeof opts.fps === "number" && Number.isFinite(opts.fps)
+        ? { fps: Math.max(4, Math.min(15, Math.round(opts.fps))) }
+        : {}),
+      ...(typeof opts.stopCapture === "boolean" ? { stop_capture: opts.stopCapture } : {}),
+    };
+    const res = await this.call("set_preview", payload, enabled);
+    if (!res.ok && enabled) {
+      this.previewActive = false;
+      this.emit();
+    }
+    return { ...res, snapshot: this.getSnapshot() };
+  }
+
+  public async trainStart(): Promise<EyeContactOperationResult> {
+    this.previewActive = true;
+    const res = await this.call("train_start", {}, true);
+    if (!res.ok) {
+      this.emitTraining({
+        phase: "error",
+        progress: 0,
+        message: res.error || "Could not start personal model training.",
+      });
+    }
+    return { ...res, snapshot: this.getSnapshot() };
+  }
+
+  public async trainCancel(): Promise<EyeContactOperationResult> {
+    return this.call("train_cancel", {}, false);
+  }
+
+  public async trainResetModel(): Promise<EyeContactOperationResult> {
+    return this.call("train_reset_model", {}, true);
+  }
+
   private tryCleanupStaleLock(): void {
     const { lockPath } = this.resolvePathsFn();
     if (!existsSync(lockPath)) return;
@@ -1036,9 +1180,10 @@ export class EyeContactManager {
 
   public async eraseLocalData(): Promise<void> {
     await this.shutdown();
-    const { lockPath } = this.resolvePathsFn();
+    const { dataDir, lockPath } = this.resolvePathsFn();
     try {
       rmSync(lockPath, { force: true });
+      rmSync(join(dataDir, "models"), { recursive: true, force: true });
     } catch {
       // Best-effort cleanup.
     }

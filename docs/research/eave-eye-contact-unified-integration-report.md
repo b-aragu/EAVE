@@ -59,3 +59,26 @@ Derived deterministically by `deriveEyeContactState()` in `src/shared/eyeContact
 - Replaced double full `/proc/<pid>/fd` scans in `service.py` with a single-pass `_scan_device_openers()`.
 - Switched neural PyTorch loading to a non-blocking background loader thread emitting `model_loading` events so IPC never times out.
 - Added unified `eyeContact` settings persistence in `settings.ts` (with non-destructive one-time import from `~/.openbroadcast/config.json`), persisted gaze calibration offsets, `app:eraseAllData` cleanup, and redacted safe diagnostics export.
+- Added process-wide `sys.stdout = sys.stderr` redirection in `service.py` after `_parse_args()` (preserving `_REAL_STDOUT` exclusively for `_emit()`), fixing a thread-race NDJSON stdout leak caught during concurrent preview + training verification.
+
+## 6. Live Camera Preview & Guided Personal Neural Training
+
+Added directly inside **Settings → Eye contact** (also linked via **Live Interview Setup → Preview & setup**):
+
+- **Live in-app camera preview (`set_preview` / `preview_frame`)**:
+  - Dedicated in-memory `subscribePreview` fast path routed exclusively to the control window (never forwarded to the overlay, diagnostics, tray, or status listeners).
+  - Supports **Side-by-side Compare** (`640×240` JPEG, original vs. corrected), **Single view** (`640×480` JPEG), **Mirror**, live gaze metadata pill, and calibration/training overlays.
+  - Auto-stops and releases `/dev/video0` cleanly on component unmount, control window close, or renderer crash (`setPreview(false, { stopCapture: true })`).
+- **Pure-Python guided personal model training (`engine/eye-contact/core/trainer.py`)**:
+  - Zero PyQt6 dependencies; 6-step ~20 s capture schedule (10 Hz eye-pair sampling) with live `training_progress` events (`collecting` → `training` → `completed` / `cancelled` / `error`).
+  - Writes personalized checkpoints atomically to `<userData>/eye-contact/models/gaze_correction.pth` alongside a tiny `gaze_correction.meta.json` sidecar so PyTorch stays 100% lazy on startup (`HAS_TORCH` uses `importlib.util.find_spec("torch")`).
+  - Never overwrites bundled checkpoints; supports **Cancel** and **Reset to bundled**, and clears `<userData>/eye-contact/models` on `eraseLocalData()`.
+- **Do you need training?**
+  - **Balanced (Geometric)** needs **no training** — just a 2 s calibration and good front lighting; it remains the crispest, lowest-CPU default.
+  - **Neural Quality (DeepWarp)** benefits from a well-lit 20 s personal training pass because the bundled 184-pair checkpoint is softer/blurrier on real eye crops.
+- **Verification (2026-12-29)**:
+  - `npm run typecheck && npm run lint && npm test && npm run build`: **PASS** (**228/228** tests passing, including new preview fast-path and training lifecycle unit tests in `tests/eyeContact.test.ts`).
+  - `py_compile` on `service.py`, `core/engine.py`, `core/trainer.py`: **PASS**.
+  - Isolated Linux hardware check (`/dev/video0`, temp `--data-dir`, `engine/eye-contact/.venv/bin/python`): `ready` (`models_verified=True`, `neural_loaded=False`, `source="bundled"`) → `configure(standby)` → `set_preview(compare=True)` **`(240, 640, 3)` JPEG** → `set_preview(compare=False)` **`(480, 640, 3)` JPEG** → `train_start` (`collecting` `"Look LEFT"`) → `train_cancel` (`cancelled`) → `set_preview(False, stop_capture=True)` (`service_mode="standby"`, `capturing=False`) → `shutdown` (`exit_code=0`, `lock_exists=False`, bundled `gaze_correction.pth` SHA-256 unchanged, zero orphan processes).
+  - Visually inspected decoded compare JPEG (`640×240`).
+  - Note: Full end-to-end 20 s training completion with a lit face in frame was not run during automated verification (camera pointed upward at wall/ceiling), and Windows/macOS virtual camera paths remain unverified on Linux.

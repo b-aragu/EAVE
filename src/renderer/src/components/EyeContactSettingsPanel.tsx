@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   EyeContactDeviceList,
   EyeContactMode,
   EyeContactPreset,
+  EyeContactPreviewFrame,
   EyeContactState,
   EyeContactStateSnapshot,
+  EyeContactTrainingProgress,
 } from "@shared/eyeContact";
 import { Button, Card, Notice, RangeSlider, Select, Switch } from "./ui";
-import { Check, Copy, Eye, ICON_STROKE, RefreshCw } from "./icons";
+import { Check, Copy, Eye, ICON_STROKE, Play, RefreshCw, RotateCcw, Sparkles, Square } from "./icons";
 
 const STATE_META: Record<
   EyeContactState,
@@ -80,10 +82,19 @@ export function EyeContactSettingsPanel(): JSX.Element {
   const [strengthDraft, setStrengthDraft] = useState<number | null>(null);
   const [offsetDraft, setOffsetDraft] = useState<number | null>(null);
 
+  // Live preview & personal training state (control window only)
+  const [previewOn, setPreviewOn] = useState(false);
+  const [previewCompare, setPreviewCompare] = useState(false);
+  const [previewMirror, setPreviewMirror] = useState(true);
+  const [previewFrame, setPreviewFrame] = useState<EyeContactPreviewFrame | null>(null);
+  const [training, setTraining] = useState<EyeContactTrainingProgress | null>(null);
+  const previewActiveRef = useRef(false);
+
   const refreshStatus = useCallback(async () => {
     try {
       const next = await window.eave.eyeContact.getStatus();
       setSnapshot(next);
+      if (next.training) setTraining(next.training);
     } catch {
       // Ignore if unavailable during tests.
     }
@@ -102,15 +113,63 @@ export function EyeContactSettingsPanel(): JSX.Element {
 
   useEffect(() => {
     void refreshStatus();
-    const off = window.eave.eyeContact.onStatusChanged((next) => {
+    const offStatus = window.eave.eyeContact.onStatusChanged((next) => {
       setSnapshot(next);
     });
+    const offPreview = window.eave.eyeContact.onPreviewFrame?.((frame) => {
+      setPreviewFrame(frame);
+    });
+    const offTraining = window.eave.eyeContact.onTrainingProgress?.((prog) => {
+      setTraining(prog);
+    });
     return () => {
-      off();
+      offStatus();
+      offPreview?.();
+      offTraining?.();
+      if (previewActiveRef.current) {
+        previewActiveRef.current = false;
+        void window.eave.eyeContact.setPreview(false, { stopCapture: true }).catch(() => undefined);
+      }
     };
   }, [refreshStatus]);
 
+  const togglePreview = async (nextOn: boolean): Promise<void> => {
+    setBusy(true);
+    try {
+      previewActiveRef.current = nextOn;
+      setPreviewOn(nextOn);
+      if (!nextOn) setPreviewFrame(null);
+      const res = await window.eave.eyeContact.setPreview(nextOn, {
+        compare: previewCompare,
+        mirror: previewMirror,
+        fps: 12,
+        stopCapture: !nextOn,
+      });
+      setSnapshot(res.snapshot);
+      if (!res.ok && nextOn) {
+        previewActiveRef.current = false;
+        setPreviewOn(false);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updatePreviewOption = async (opts: { compare?: boolean; mirror?: boolean }): Promise<void> => {
+    const nextCompare = opts.compare ?? previewCompare;
+    const nextMirror = opts.mirror ?? previewMirror;
+    setPreviewCompare(nextCompare);
+    setPreviewMirror(nextMirror);
+    if (previewOn) {
+      await window.eave.eyeContact
+        .setPreview(true, { compare: nextCompare, mirror: nextMirror, fps: 12 })
+        .catch(() => undefined);
+    }
+  };
+
   const status = snapshot?.status ?? null;
+  const isTrainingRunning = training?.phase === "collecting" || training?.phase === "training";
+  const modelInfo = status?.neural_model_info;
   const runtimeInfo = snapshot?.runtimeInfo;
   const state: EyeContactState = snapshot?.state ?? "disconnected";
   const stateMeta = STATE_META[state];
@@ -279,6 +338,166 @@ export function EyeContactSettingsPanel(): JSX.Element {
             }
           />
         )}
+
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-body-strong text-ink-primary">Live camera preview</div>
+            <div className="font-caption1 text-ink-secondary">
+              See exactly how your eyes look on your virtual camera before joining a call. Processed strictly locally.
+            </div>
+          </div>
+          {previewOn && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-state-success-border bg-state-success-soft px-2.5 py-0.5 font-caption2 font-medium text-state-success">
+              <span className="h-1.5 w-1.5 rounded-full bg-state-success" aria-hidden="true" />
+              Live
+            </span>
+          )}
+        </div>
+
+        <div className="relative overflow-hidden rounded-xl border border-line-subtle bg-[#101218] aspect-video min-h-[240px] flex items-center justify-center">
+          {previewOn && previewFrame ? (
+            <>
+              <img
+                src={`data:image/jpeg;base64,${previewFrame.jpeg}`}
+                alt="Eye Contact live camera preview"
+                className="h-full w-full object-contain select-none"
+                draggable={false}
+              />
+              {previewFrame.compare && (
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-white/25"
+                  />
+                  <span className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/60 px-2.5 py-0.5 font-caption2 font-medium text-[#d4d8e2] backdrop-blur-sm">
+                    Original
+                  </span>
+                  <span className="pointer-events-none absolute right-3 top-3 rounded-full bg-black/60 px-2.5 py-0.5 font-caption2 font-medium text-[#a99cff] backdrop-blur-sm">
+                    Corrected
+                  </span>
+                </>
+              )}
+              {isTrainingRunning && training?.message && (
+                <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
+                  <span className="rounded-full border border-accent-border bg-black/75 px-3.5 py-1 font-caption1 font-medium text-white backdrop-blur-sm">
+                    {training.message}
+                  </span>
+                </div>
+              )}
+              {!isTrainingRunning && status?.calibrating && (
+                <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
+                  <span className="rounded-full border border-accent-border bg-black/75 px-3.5 py-1 font-caption1 font-medium text-white backdrop-blur-sm">
+                    Look straight at your webcam lens… ({status.calibration_samples ?? 0} samples)
+                  </span>
+                </div>
+              )}
+              <div className="pointer-events-none absolute bottom-3 left-3">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 font-caption2 text-[#e8eaf0] backdrop-blur-sm">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      !previewFrame.gaze.face_detected
+                        ? "bg-state-warning"
+                        : previewFrame.gaze.blinking
+                          ? "bg-ink-muted"
+                          : previewFrame.gaze.looking_at_camera
+                            ? "bg-state-success"
+                            : "bg-accent-text"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  {!previewFrame.gaze.face_detected
+                    ? "Position your face in frame"
+                    : previewFrame.gaze.blinking
+                      ? "Blink detected (paused)"
+                      : previewFrame.gaze.looking_at_camera
+                        ? "Looking at camera"
+                        : "Correcting gaze"}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div className="px-6 text-center space-y-3">
+              <Eye
+                size={26}
+                strokeWidth={ICON_STROKE}
+                className="mx-auto text-ink-muted"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <div className="font-body-strong text-[#e8eaf0]">
+                  {previewOn ? "Opening webcam…" : "Preview is paused"}
+                </div>
+                <p className="font-caption1 text-[#a3a8b8] max-w-md mx-auto">
+                  Preview uses Eave&apos;s Eye Contact engine directly — your webcam LED turns off again as soon as you stop previewing or leave Settings.
+                </p>
+              </div>
+              {!previewOn && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy || !snapshot?.available}
+                  onClick={() => void togglePreview(true)}
+                >
+                  <Play size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Preview my camera
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant={previewOn ? "secondary" : "primary"}
+              size="sm"
+              disabled={busy || !snapshot?.available}
+              onClick={() => void togglePreview(!previewOn)}
+            >
+              {previewOn ? (
+                <>
+                  <Square size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Stop preview
+                </>
+              ) : (
+                <>
+                  <Play size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  Preview my camera
+                </>
+              )}
+            </Button>
+            <Button
+              variant={previewCompare ? "primary" : "secondary"}
+              size="sm"
+              disabled={busy || !snapshot?.available}
+              onClick={() => void updatePreviewOption({ compare: !previewCompare })}
+            >
+              Compare
+            </Button>
+            <Button
+              variant={previewMirror ? "primary" : "secondary"}
+              size="sm"
+              disabled={busy || !snapshot?.available}
+              onClick={() => void updatePreviewOption({ mirror: !previewMirror })}
+            >
+              Mirror
+            </Button>
+          </div>
+          <Button
+            variant={status?.calibrating ? "primary" : "secondary"}
+            size="sm"
+            disabled={busy || !capturing}
+            onClick={() =>
+              void run(() =>
+                window.eave.eyeContact.calibrate(status?.calibrating ? "stop" : "start"),
+              )
+            }
+          >
+            {status?.calibrating ? "Finish calibration" : "Calibrate gaze"}
+          </Button>
+        </div>
+      </Card>
 
       <Card className="p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -609,6 +828,96 @@ export function EyeContactSettingsPanel(): JSX.Element {
             </div>
           </div>
         </div>
+      </Card>
+
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="font-body-strong text-ink-primary flex items-center gap-1.5">
+                <Sparkles size={15} strokeWidth={ICON_STROKE} className="text-accent-text" aria-hidden="true" />
+                Personal neural model &amp; training
+              </div>
+              <span className="rounded-full border border-line bg-bg-subtle px-2 py-0.5 font-caption2 font-medium text-ink-secondary">
+                {modelInfo?.source === "personalized"
+                  ? `Personalized${modelInfo.num_pairs ? ` · ${modelInfo.num_pairs} pairs` : ""}`
+                  : modelInfo?.source === "bundled"
+                    ? "Bundled default · 184 pairs"
+                    : "Unavailable"}
+              </span>
+            </div>
+            <p className="font-caption1 text-ink-secondary max-w-xl">
+              <strong>Do I need training?</strong> Not for <strong>Balanced (Geometric)</strong> — it works right away with a quick calibration. If you use <strong>Neural Quality (DeepWarp)</strong>, a 20-second well-lit training pass on your own face noticeably improves eye clarity and realism.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {isTrainingRunning ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void run(() => window.eave.eyeContact.trainCancel())}
+              >
+                Cancel
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || !snapshot?.available || !status?.neural_available}
+                onClick={() => {
+                  previewActiveRef.current = true;
+                  setPreviewOn(true);
+                  void run(() => window.eave.eyeContact.trainStart());
+                }}
+              >
+                <Sparkles size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                Train personal model (~20s)
+              </Button>
+            )}
+            {modelInfo?.source === "personalized" && !isTrainingRunning && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() => void run(() => window.eave.eyeContact.trainResetModel())}
+              >
+                <RotateCcw size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                Reset
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {training && training.phase !== "idle" && (
+          <div className="space-y-1.5 border-t border-line-subtle pt-3">
+            <div className="flex items-center justify-between font-caption1">
+              <span
+                className={
+                  training.phase === "error"
+                    ? "text-state-error"
+                    : training.phase === "completed"
+                      ? "text-state-success"
+                      : "text-ink-primary"
+                }
+              >
+                {training.message}
+              </span>
+              <span className="font-mono text-ink-muted">{Math.round(training.progress)}%</span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-bg-subtle">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  training.phase === "error"
+                    ? "bg-state-error"
+                    : training.phase === "completed"
+                      ? "bg-state-success"
+                      : "bg-accent"
+                }`}
+                style={{ width: `${Math.max(2, Math.min(100, training.progress))}%` }}
+              />
+            </div>
+          </div>
+        )}
       </Card>
 
       <Card className="p-4 space-y-3">

@@ -2173,9 +2173,15 @@ export function registerIpc(): void {
     return setActiveConversationThread(id);
   });
 
-  // ---- eye contact engine (OpenBroadcast headless subprocess; control window only) ----
+  // ---- eye contact engine (embedded Eave subsystem; control window only) ----
   eyeContactManager.subscribe((snapshot) => {
     safeSendToWebContents(getControlWindow()?.webContents, IPC.eyeContactStatusChanged, snapshot);
+  });
+  eyeContactManager.subscribePreview((frame) => {
+    safeSendToWebContents(getControlWindow()?.webContents, IPC.eyeContactPreviewFrame, frame);
+  });
+  eyeContactManager.subscribeTraining((progress) => {
+    safeSendToWebContents(getControlWindow()?.webContents, IPC.eyeContactTrainingProgress, progress);
   });
   ipcMain.handle(IPC.eyeContactGetStatus, (e) => {
     assertTrustedSender(e, ["control"]);
@@ -2274,5 +2280,33 @@ export function registerIpc(): void {
     if (b === null) throw new Error("Invalid virtual camera flag.");
     const dev = typeof device === "string" && /^\/dev\/video\d+$/.test(device.trim()) ? device.trim() : undefined;
     return eyeContactManager.setVirtcam(b, dev);
+  });
+  ipcMain.handle(IPC.eyeContactSetPreview, (e, enabled: unknown, rawOpts: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const b = validateBooleanArg(enabled);
+    if (b === null) throw new Error("Invalid preview flag.");
+    const opts: { compare?: boolean; mirror?: boolean; fps?: number; stopCapture?: boolean } = {};
+    if (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
+      const r = rawOpts as Record<string, unknown>;
+      if (typeof r.compare === "boolean") opts.compare = r.compare;
+      if (typeof r.mirror === "boolean") opts.mirror = r.mirror;
+      if (typeof r.fps === "number" && Number.isFinite(r.fps)) {
+        opts.fps = Math.max(4, Math.min(15, Math.round(r.fps)));
+      }
+      if (typeof r.stopCapture === "boolean") opts.stopCapture = r.stopCapture;
+    }
+    return eyeContactManager.setPreview(b, opts);
+  });
+  ipcMain.handle(IPC.eyeContactTrainStart, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.trainStart();
+  });
+  ipcMain.handle(IPC.eyeContactTrainCancel, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.trainCancel();
+  });
+  ipcMain.handle(IPC.eyeContactTrainResetModel, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return eyeContactManager.trainResetModel();
   });
 }

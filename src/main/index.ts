@@ -237,9 +237,11 @@ function bootstrap(): void {
   createWindows();
   const controlWin = getControlWindow();
   controlWin?.webContents.on("render-process-gone", () => {
+    void eyeContactManager.setPreview(false, { stopCapture: true });
     void eyeContactManager.setSessionActive(false);
   });
   controlWin?.on("closed", () => {
+    void eyeContactManager.setPreview(false, { stopCapture: true });
     void eyeContactManager.setSessionActive(false);
   });
   createTray();

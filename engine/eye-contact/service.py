@@ -21,6 +21,7 @@ Commands:
 """
 
 import argparse
+import base64
 import glob
 import json
 import os
@@ -233,7 +234,12 @@ class EngineService:
                 raise FileNotFoundError(
                     "MODEL_MISSING: Required face landmark model is missing."
                 )
-            self.engine = GazeEngine(self.config, base_dir=str(_SCRIPT_DIR), models_dir=str(self.models_dir))
+            self.engine = GazeEngine(
+                self.config,
+                base_dir=str(_SCRIPT_DIR),
+                models_dir=str(self.models_dir),
+                user_models_dir=str(self.data_dir / "models"),
+            )
 
         self._running = False
         self._capturing = False
@@ -252,7 +258,8 @@ class EngineService:
         self._auto_sync_session = bool(self.config.get("auto_sync_eave_session", True))
         self._manual_hold = False
         self._session_hold = False
-        self._wake_reason = None  # "manual" | "virtcam_consumer" | "eave_session" | None
+        self._preview_hold = False
+        self._wake_reason = None  # "manual" | "virtcam_consumer" | "eave_session" | "preview" | None
         self._consumer_app = None
         self._direct_webcam_app = None
         self._standby_frame = None
@@ -261,6 +268,22 @@ class EngineService:
         self._last_standby_send = 0.0
         self._last_standby_metrics = 0.0
         self._consumer_confirm_count = 0
+
+        # Live preview state (control window only, JPEG-over-stdio)
+        self._preview_enabled = False
+        self._preview_compare = False
+        self._preview_mirror = True
+        self._preview_fps = 12
+        self._last_preview_t = 0.0
+
+        # Guided personal training state
+        self._training_active = False
+        self._training_collecting = False
+        self._train_cancel_event = threading.Event()
+        self._train_thread = None
+        self._train_pairs = []
+        self._train_dataset = None
+        self._last_train_sample_t = 0.0
 
     def _refresh_virtcam_inventory_locked(self):
         devices = _discover_video_devices()
@@ -405,13 +428,40 @@ class EngineService:
             if frame.shape[1] != w or frame.shape[0] != h:
                 frame = self._cv2.resize(frame, (w, h), interpolation=self._cv2.INTER_LINEAR)
 
+            raw_for_preview = None
+            emit_preview = None
             with redirect_stdout(sys.stderr):
                 with self._lock:
                     if not self._capturing:
                         break
-                    corrected, _, _, _ = self.engine.process_frame(frame)
+                    if self._preview_enabled and self._preview_compare:
+                        raw_for_preview = frame.copy()
+                    sample_for_train = None
+                    if self._training_collecting:
+                        now_s = time.perf_counter()
+                        if (now_s - self._last_train_sample_t) >= 0.10:
+                            self._last_train_sample_t = now_s
+                            sample_for_train = frame.copy()
+                    corrected, eye_data, gaze_info, _ = self.engine.process_frame(frame)
                     if self.engine.virtcam_active:
                         self.engine.send_virtcam(corrected)
+                    if sample_for_train is not None and eye_data is not None and self._train_dataset is not None:
+                        try:
+                            for inp_p, tgt_p, off in self._train_dataset.generate_pair(sample_for_train, eye_data, min_offset=0.0):
+                                self._train_pairs.append({"input": inp_p, "target": tgt_p, "offset": off})
+                        except Exception:
+                            pass
+                    if self._preview_enabled:
+                        now_p = time.perf_counter()
+                        min_dt = 1.0 / max(4, int(self._preview_fps))
+                        if (now_p - self._last_preview_t) >= min_dt:
+                            self._last_preview_t = now_p
+                            emit_preview = self._encode_preview_locked(
+                                raw_for_preview, corrected, eye_data, gaze_info
+                            )
+
+            if emit_preview is not None:
+                _emit(emit_preview)
 
             now = time.perf_counter()
             if (now - last_metrics) >= 1.0:
@@ -422,6 +472,222 @@ class EngineService:
 
         cap.release()
         self._camera_state = "idle"
+
+    def _encode_preview_locked(self, raw_frame, corrected_frame, eye_data, gaze_info):
+        cv2 = self._cv2
+        compare = bool(self._preview_compare and raw_frame is not None)
+        mirror = bool(self._preview_mirror)
+        if compare:
+            left = cv2.resize(raw_frame, (320, 240), interpolation=cv2.INTER_AREA)
+            right = cv2.resize(corrected_frame, (320, 240), interpolation=cv2.INTER_AREA)
+            if mirror:
+                left = cv2.flip(left, 1)
+                right = cv2.flip(right, 1)
+            out = self._np.hstack([left, right])
+        else:
+            out = cv2.flip(corrected_frame, 1) if mirror else corrected_frame
+        ok, buf = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+        if not ok:
+            return None
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        return {
+            "event": "preview_frame",
+            "jpeg": b64,
+            "compare": compare,
+            "mirror": mirror,
+            "width": int(out.shape[1]),
+            "height": int(out.shape[0]),
+            "gaze": {
+                "face_detected": eye_data is not None,
+                "blinking": bool(eye_data.get("is_blinking", False)) if eye_data is not None else False,
+                "looking_at_camera": bool(gaze_info.get("is_looking_at_camera", False)) if gaze_info is not None else False,
+                "yaw": round(float(gaze_info.get("yaw", 0.0)), 1) if gaze_info is not None else 0.0,
+                "pitch": round(float(gaze_info.get("pitch", 0.0)), 1) if gaze_info is not None else 0.0,
+            },
+        }
+
+    def _start_training_locked(self):
+        if self._training_active:
+            return False, "Training is already running."
+        from core.engine import HAS_TORCH
+        if not HAS_TORCH:
+            return False, "PyTorch is required for personal model training."
+
+        from core.eye_corrector import EyeCorrector
+        from core.gaze_model import GazeCorrectionDataset
+
+        clean_corrector = EyeCorrector(strength=1.0, amplification=1.0, smoothing=0.0)
+        self._train_dataset = GazeCorrectionDataset(self.engine.face_detector, clean_corrector)
+        self._train_pairs = []
+        self._train_cancel_event.clear()
+        self._training_active = True
+        self._training_collecting = False
+        self._last_train_sample_t = 0.0
+
+        # Ensure camera & preview are running while collecting guided frames
+        self._preview_hold = True
+        self._preview_enabled = True
+        if not self._capturing:
+            if self._virtcam_available:
+                try:
+                    self._ensure_virtcam_open_locked()
+                except Exception:
+                    self._virtcam_available = False
+            if not self._wake_reason:
+                self._wake_reason = "preview"
+            self._start_capture()
+
+        directions = [
+            ("Look LEFT", 4.0),
+            ("Look RIGHT", 4.0),
+            ("Look UP", 3.0),
+            ("Look DOWN", 3.0),
+            ("Look straight at camera", 2.0),
+            ("Move head slowly while glancing at camera", 4.0),
+        ]
+
+        def _worker():
+            try:
+                total_steps = len(directions)
+                for idx, (label, duration) in enumerate(directions):
+                    if self._train_cancel_event.is_set() or not self._running:
+                        _emit({
+                            "event": "training_progress",
+                            "phase": "cancelled",
+                            "progress": 0,
+                            "message": "Training cancelled.",
+                        })
+                        return
+                    with self._lock:
+                        self._training_collecting = True
+                    end_t = time.perf_counter() + duration
+                    while time.perf_counter() < end_t:
+                        if self._train_cancel_event.is_set() or not self._running:
+                            with self._lock:
+                                self._training_collecting = False
+                            _emit({
+                                "event": "training_progress",
+                                "phase": "cancelled",
+                                "progress": 0,
+                                "message": "Training cancelled.",
+                            })
+                            return
+                        rem = max(0.0, end_t - time.perf_counter())
+                        step_frac = (duration - rem) / max(0.1, duration)
+                        pct = int(round(((idx + step_frac) / total_steps) * 40))
+                        with self._lock:
+                            n_pairs = len(self._train_pairs)
+                        _emit({
+                            "event": "training_progress",
+                            "phase": "collecting",
+                            "step": label,
+                            "remaining_s": round(rem, 1),
+                            "pairs": n_pairs,
+                            "progress": min(40, pct),
+                            "message": f"{label} ({int(round(rem))}s) · {n_pairs} eye pairs",
+                        })
+                        time.sleep(0.25)
+                    with self._lock:
+                        self._training_collecting = False
+
+                with self._lock:
+                    pairs = list(self._train_pairs)
+                if len(pairs) < 40:
+                    _emit({
+                        "event": "training_progress",
+                        "phase": "error",
+                        "pairs": len(pairs),
+                        "progress": 0,
+                        "message": f"Only captured {len(pairs)} eye pairs (need 40+). Improve lighting and keep your face centered.",
+                    })
+                    return
+
+                _emit({
+                    "event": "training_progress",
+                    "phase": "training",
+                    "pairs": len(pairs),
+                    "progress": 42,
+                    "message": f"Training personal model on {len(pairs)} eye pairs…",
+                })
+
+                from core.trainer import train_personal_gaze_model
+                user_model_path = str(self.data_dir / "models" / "gaze_correction.pth")
+
+                def _on_epoch(ep, total_ep, val_loss, pct):
+                    _emit({
+                        "event": "training_progress",
+                        "phase": "training",
+                        "pairs": len(pairs),
+                        "progress": 40 + int(round(pct * 0.58)),
+                        "val_loss": round(val_loss, 5),
+                        "message": f"Epoch {ep}/{total_ep} · loss {val_loss:.4f}",
+                    })
+
+                with redirect_stdout(sys.stderr):
+                    res = train_personal_gaze_model(
+                        pairs=pairs,
+                        model_path=user_model_path,
+                        epochs=25,
+                        batch_size=16,
+                        lr=2.5e-3,
+                        num_threads=2,
+                        cancel_event=self._train_cancel_event,
+                        progress_cb=_on_epoch,
+                    )
+
+                if res.get("cancelled"):
+                    _emit({
+                        "event": "training_progress",
+                        "phase": "cancelled",
+                        "progress": 0,
+                        "message": "Training cancelled.",
+                    })
+                    return
+
+                with redirect_stdout(sys.stderr):
+                    with self._lock:
+                        ok, reload_err = self.engine.reload_neural_model()
+                        if ok:
+                            self._neural_desired = True
+                            self.engine.set_use_neural(True, load_neural_now=False)
+                        status = self._status_payload()
+
+                if not ok:
+                    _emit({
+                        "event": "training_progress",
+                        "phase": "error",
+                        "progress": 0,
+                        "message": f"Model saved but failed to load: {reload_err}",
+                    })
+                    return
+
+                _emit({
+                    "event": "training_progress",
+                    "phase": "completed",
+                    "pairs": res["num_pairs"],
+                    "progress": 100,
+                    "val_loss": round(res["val_loss"], 5),
+                    "baseline_loss": round(res["baseline_loss"], 5),
+                    "message": f"Personal model ready ({res['num_pairs']} pairs). Switched to Neural mode.",
+                })
+                _emit({"event": "metrics", "data": status})
+            except Exception as e:
+                _emit({
+                    "event": "training_progress",
+                    "phase": "error",
+                    "progress": 0,
+                    "message": f"Training failed: {e}",
+                })
+            finally:
+                with self._lock:
+                    self._training_collecting = False
+                    self._training_active = False
+                    self._train_pairs = []
+                    self._train_dataset = None
+
+        self._train_thread = threading.Thread(target=_worker, daemon=True)
+        self._train_thread.start()
+        return True, None
 
     def _emit_metrics_locked(self):
         _emit({"event": "metrics", "data": self._status_payload()})
@@ -499,6 +765,8 @@ class EngineService:
         st["direct_webcam_app"] = self._direct_webcam_app
         st["virtcam_available"] = self._virtcam_available
         st["virtcam_label"] = self._virtcam_label
+        st["preview_active"] = self._preview_enabled
+        st["training_active"] = self._training_active
         st["models_verified"] = bool(self._manifest_check["ok"])
         st["missing_models"] = list(self._manifest_check["missing"]) + list(self._manifest_check["mismatched"])
         return st
@@ -578,7 +846,13 @@ class EngineService:
                             "device": cam_dev,
                             "virtcam_device": vcam_dev,
                         })
-                    if (not self._manual_hold) and (not self._session_hold) and self._standby_enabled:
+                    if (
+                        (not self._manual_hold)
+                        and (not self._session_hold)
+                        and (not self._preview_hold)
+                        and (not self._training_active)
+                        and self._standby_enabled
+                    ):
                         if not consumers:
                             if self._consumer_missing_since is None:
                                 self._consumer_missing_since = now
@@ -684,6 +958,10 @@ class EngineService:
             # Commands that stop the capture thread MUST join it outside self._lock
             if cmd == "stop":
                 with self._lock:
+                    self._train_cancel_event.set()
+                    self._training_collecting = False
+                    self._preview_enabled = False
+                    self._preview_hold = False
                     self._manual_hold = False
                     self._session_hold = False
                     self._consumer_missing_since = None
@@ -699,6 +977,65 @@ class EngineService:
                     else:
                         self.engine.stop_virtcam()
                     resp["status"] = self._status_payload()
+                return resp
+
+            if cmd == "set_preview":
+                if not isinstance(msg.get("enabled"), bool):
+                    return self._err(req_id, "INVALID_PARAMS", "enabled must be boolean")
+                enabled = msg["enabled"]
+                stop_capture_req = bool(msg.get("stop_capture", True))
+                should_stop = False
+                with self._lock:
+                    if isinstance(msg.get("compare"), bool):
+                        self._preview_compare = msg["compare"]
+                    if isinstance(msg.get("mirror"), bool):
+                        self._preview_mirror = msg["mirror"]
+                    if isinstance(msg.get("fps"), (int, float)):
+                        self._preview_fps = max(4, min(15, int(msg["fps"])))
+                    self._preview_enabled = enabled
+                    if enabled:
+                        self._preview_hold = True
+                        self._last_preview_t = 0.0
+                        if not self._capturing:
+                            if self._virtcam_available:
+                                try:
+                                    self._ensure_virtcam_open_locked()
+                                except Exception:
+                                    self._virtcam_available = False
+                            self._wake_reason = "preview"
+                            self._start_capture()
+                    else:
+                        self._preview_hold = False
+                        if (
+                            (stop_capture_req or self._wake_reason == "preview")
+                            and (not self._manual_hold)
+                            and (not self._session_hold)
+                            and (not self._training_active)
+                            and self._capturing
+                        ):
+                            vcam = self.engine.virtcam_device
+                            has_consumer = bool(
+                                _scan_device_openers([vcam], exclude_pid=os.getpid()).get(vcam)
+                            )
+                            if not has_consumer:
+                                should_stop = True
+                            else:
+                                self._wake_reason = "virtcam_consumer"
+                    resp["preview_active"] = self._preview_enabled
+                    resp["status"] = self._status_payload()
+                if should_stop:
+                    self._stop_capture()
+                    with self._lock:
+                        self._wake_reason = None
+                        if self._standby_enabled and self._virtcam_available:
+                            try:
+                                self._ensure_virtcam_open_locked()
+                                self._send_standby_frame_locked()
+                            except Exception:
+                                self._virtcam_available = False
+                        else:
+                            self.engine.stop_virtcam()
+                        resp["status"] = self._status_payload()
                 return resp
 
             if cmd == "set_camera":
@@ -905,9 +1242,28 @@ class EngineService:
                 elif cmd == "set_profiler":
                     self.engine.profiler.set_enabled(bool(msg.get("enabled", False)))
                     resp["profiler_enabled"] = self.engine.profiler.enabled
+                elif cmd == "train_start":
+                    ok, err = self._start_training_locked()
+                    if not ok:
+                        return self._err(req_id, "TRAINING_FAILED", err or "Could not start training.")
+                    resp["training_active"] = True
+                    resp["status"] = self._status_payload()
+                elif cmd == "train_cancel":
+                    self._train_cancel_event.set()
+                    self._training_collecting = False
+                    resp["training_active"] = self._training_active
+                    resp["status"] = self._status_payload()
+                elif cmd == "train_reset_model":
+                    self._train_cancel_event.set()
+                    self._training_collecting = False
+                    removed = self.engine.reset_personal_neural_model()
+                    resp["removed"] = bool(removed)
+                    resp["status"] = self._status_payload()
                 elif cmd == "get_status":
                     resp["status"] = self._status_payload()
                 elif cmd == "shutdown":
+                    self._train_cancel_event.set()
+                    self._preview_enabled = False
                     self._running = False
                 else:
                     return self._err(req_id, "UNKNOWN_COMMAND", f"Unknown command: {cmd}")
@@ -974,6 +1330,9 @@ def _parse_args():
 
 if __name__ == "__main__":
     args = _parse_args()
+    # Route all accidental print()/library stdout across every thread to stderr
+    # so the NDJSON protocol stream on _REAL_STDOUT can never be corrupted.
+    sys.stdout = sys.stderr
     lock_path = os.path.join(args.data_dir, "engine.lock")
     _lock = _InstanceLock(lock_path)
     if not _lock.acquire():

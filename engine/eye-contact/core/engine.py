@@ -73,10 +73,11 @@ def verify_models_manifest(models_dir):
 class GazeEngine:
     """Thread-safe core gaze-correction pipeline with preset & lazy model loading."""
 
-    def __init__(self, config=None, base_dir=None, models_dir=None, load_models=True):
+    def __init__(self, config=None, base_dir=None, models_dir=None, user_models_dir=None, load_models=True):
         self.config = dict(config or {})
         self.base_dir = base_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.models_dir = models_dir or os.path.join(self.base_dir, "models")
+        self.user_models_dir = user_models_dir
 
         preset_id = self.config.get("performance_preset", "balanced")
         if preset_id not in PERFORMANCE_PRESETS:
@@ -149,12 +150,42 @@ class GazeEngine:
         self._virtcam_device = self.config.get("virtcam_device", "/dev/video10")
         self._virtcam_size = tuple(self.config.get("processing_resolution", [640, 480]))
 
+    def _resolve_neural_model_path(self):
+        """Prefer user's personalized model when present, falling back to bundled default."""
+        if self.user_models_dir:
+            user_path = os.path.join(self.user_models_dir, "gaze_correction.pth")
+            if os.path.isfile(user_path):
+                return user_path, "personalized"
+        bundled_path = os.path.join(self.models_dir, "gaze_correction.pth")
+        if os.path.isfile(bundled_path):
+            return bundled_path, "bundled"
+        return None, "missing"
+
+    def get_neural_model_info(self):
+        """Return lightweight metadata without importing PyTorch."""
+        path, source = self._resolve_neural_model_path()
+        info = {"source": source}
+        if source == "personalized" and path:
+            from core.trainer import read_model_meta_sidecar
+            meta = read_model_meta_sidecar(path)
+            if meta:
+                for key in ("num_pairs", "val_loss", "baseline_loss", "trained_at"):
+                    if key in meta:
+                        info[key] = meta[key]
+        elif self.neural_corrector is not None and isinstance(self.neural_corrector.checkpoint_meta, dict):
+            meta = self.neural_corrector.checkpoint_meta
+            for key in ("num_pairs", "val_loss", "baseline_loss", "trained_at"):
+                if key in meta:
+                    info[key] = meta[key]
+        return info
+
     @property
     def neural_available(self):
+        path, _source = self._resolve_neural_model_path()
         return (self.neural_corrector is not None) or (
             self._load_models_allowed
             and HAS_NEURAL
-            and os.path.isfile(os.path.join(self.models_dir, "gaze_correction.pth"))
+            and path is not None
         )
 
     @property
@@ -205,11 +236,11 @@ class GazeEngine:
             return None, "Neural model loading is disabled."
         if self.neural_corrector is not None and not force:
             return self.neural_corrector, None
-        model_path = os.path.join(self.models_dir, "gaze_correction.pth")
+        model_path, _source = self._resolve_neural_model_path()
         if not HAS_NEURAL:
             return None, "PyTorch is not installed in the Eye Contact runtime."
-        if not os.path.isfile(model_path):
-            return None, f"Neural checkpoint missing at {model_path}."
+        if not model_path:
+            return None, "Neural checkpoint missing."
         if num_threads is None:
             preset = PERFORMANCE_PRESETS.get(self.preset_id, PERFORMANCE_PRESETS["balanced"])
             num_threads = int(preset.get("torch_threads", 2))
@@ -219,6 +250,37 @@ class GazeEngine:
             return nc, None
         except Exception as e:
             return None, str(e)
+
+    def reload_neural_model(self):
+        """Force-reload the active neural model (e.g. right after personal training)."""
+        preset = PERFORMANCE_PRESETS.get(self.preset_id, PERFORMANCE_PRESETS["balanced"])
+        nc, err = self.load_neural_model(num_threads=int(preset.get("torch_threads", 2)), force=True)
+        if nc is not None:
+            self.neural_corrector = nc
+            self.neural_corrector.reset()
+            self.model_load_error = None
+            return True, None
+        self.model_load_error = err
+        return False, err
+
+    def reset_personal_neural_model(self):
+        """Delete user's personalized model & sidecar and revert to bundled default."""
+        removed = False
+        if self.user_models_dir:
+            for name in ("gaze_correction.pth", "gaze_correction.meta.json"):
+                target = os.path.join(self.user_models_dir, name)
+                if os.path.isfile(target):
+                    try:
+                        os.unlink(target)
+                        removed = True
+                    except OSError:
+                        pass
+        if self.neural_corrector is not None:
+            ok, _err = self.reload_neural_model()
+            if not ok:
+                self.neural_corrector = None
+                self.use_neural = False
+        return removed
 
     def _ensure_neural_loaded(self, num_threads=None, force=False):
         if not self._load_models_allowed:
@@ -519,6 +581,7 @@ class GazeEngine:
             "mode": "neural" if self.use_neural else "geometric",
             "neural_available": self.neural_available,
             "neural_loaded": self.neural_loaded,
+            "neural_model_info": self.get_neural_model_info(),
             "segmenter_available": self.segmenter_available,
             "segmenter_loaded": self.segmenter_loaded,
             "model_loading": self.model_loading,
@@ -526,6 +589,9 @@ class GazeEngine:
             "virtcam_active": self.virtcam_active,
             "virtcam_device": self.virtcam_device,
             "calibrating": self.calibrating,
+            "calibration_samples": (
+                len(self.gaze_estimator._calibration_samples) if self.calibrating else 0
+            ),
             "calibrated": abs(cal_off["yaw"]) > 0.001 or abs(cal_off["pitch"]) > 0.001,
             "calibration_offset": cal_off,
             "strength": self.eye_corrector.strength,

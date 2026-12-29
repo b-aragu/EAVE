@@ -46,7 +46,10 @@ import type {
   EyeContactOperationResult,
   EyeContactParamsPatch,
   EyeContactPreset,
+  EyeContactPreviewFrame,
+  EyeContactPreviewOptions,
   EyeContactStateSnapshot,
+  EyeContactTrainingProgress,
 } from "./eyeContact";
 import type {
   LocalWhisperStatus,
@@ -246,7 +249,16 @@ export interface EaveApi {
     setSessionActive: (active: boolean) => Promise<EyeContactOperationResult>;
     calibrate: (action: "start" | "stop" | "reset") => Promise<EyeContactOperationResult>;
     setVirtcam: (enabled: boolean, device?: string) => Promise<EyeContactOperationResult>;
+    setPreview: (
+      enabled: boolean,
+      opts?: EyeContactPreviewOptions,
+    ) => Promise<EyeContactOperationResult>;
+    trainStart: () => Promise<EyeContactOperationResult>;
+    trainCancel: () => Promise<EyeContactOperationResult>;
+    trainResetModel: () => Promise<EyeContactOperationResult>;
     onStatusChanged: (cb: (snapshot: EyeContactStateSnapshot) => void) => () => void;
+    onPreviewFrame: (cb: (frame: EyeContactPreviewFrame) => void) => () => void;
+    onTrainingProgress: (cb: (progress: EyeContactTrainingProgress) => void) => () => void;
   };
   overlay: {
     toggle: () => void;

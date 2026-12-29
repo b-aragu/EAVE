@@ -3,7 +3,53 @@
 export type EyeContactPreset = "ultra_low" | "balanced" | "neural_quality";
 export type EyeContactMode = "geometric" | "neural";
 export type EyeContactServiceMode = "stopped" | "standby" | "active";
-export type EyeContactWakeReason = "manual" | "virtcam_consumer" | "eave_session" | null;
+export type EyeContactWakeReason =
+  | "manual"
+  | "virtcam_consumer"
+  | "eave_session"
+  | "preview"
+  | null;
+
+export interface EyeContactModelInfo {
+  source: "personalized" | "bundled" | "missing";
+  num_pairs?: number;
+  val_loss?: number;
+  baseline_loss?: number;
+  trained_at?: number;
+}
+
+export interface EyeContactPreviewOptions {
+  compare?: boolean;
+  mirror?: boolean;
+  fps?: number;
+  stopCapture?: boolean;
+}
+
+export interface EyeContactPreviewFrame {
+  jpeg: string;
+  compare: boolean;
+  mirror: boolean;
+  width: number;
+  height: number;
+  gaze: {
+    face_detected: boolean;
+    blinking: boolean;
+    looking_at_camera: boolean;
+    yaw: number;
+    pitch: number;
+  };
+}
+
+export interface EyeContactTrainingProgress {
+  phase: "idle" | "collecting" | "training" | "completed" | "cancelled" | "error";
+  step?: string;
+  remaining_s?: number;
+  pairs?: number;
+  progress: number;
+  message: string;
+  val_loss?: number;
+  baseline_loss?: number;
+}
 export type EyeContactConnectionState =
   | "disconnected"
   | "starting"
@@ -113,6 +159,7 @@ export interface EyeContactStatus {
   mode: EyeContactMode;
   neural_available: boolean;
   neural_loaded?: boolean;
+  neural_model_info?: EyeContactModelInfo;
   segmenter_available: boolean;
   segmenter_loaded?: boolean;
   model_loading?: boolean;
@@ -122,8 +169,11 @@ export interface EyeContactStatus {
   virtcam_device: string;
   virtcam_label?: string | null;
   calibrating: boolean;
+  calibration_samples?: number;
   calibrated: boolean;
   calibration_offset?: EyeContactCalibrationOffset;
+  preview_active?: boolean;
+  training_active?: boolean;
   strength: number;
   amplification: number;
   attention_offset: number;
@@ -156,6 +206,8 @@ export interface EyeContactStateSnapshot {
   lastError: string | null;
   lastErrorCode: string | null;
   modelLoading?: boolean;
+  previewActive?: boolean;
+  training?: EyeContactTrainingProgress | null;
   recoveryAttempt?: number;
   maxRecoveryAttempts?: number;
   runtimeInfo?: EyeContactRuntimeInfo;

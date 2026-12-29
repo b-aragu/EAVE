@@ -1511,7 +1511,7 @@ export function LiveInterviewSetupPanel({
                       </div>
                     </div>
                     <Button variant="secondary" size="xs" onClick={() => onOpenSettings("eye-contact")}>
-                      Eye contact
+                      Preview &amp; setup
                     </Button>
                   </div>
                 </div>

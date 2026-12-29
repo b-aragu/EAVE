@@ -365,6 +365,216 @@ test("EyeContactManager: configure sync, async model_loading, camera errors, cra
   assert.equal(manager.getSnapshot().state, "disconnected");
 });
 
+test("EyeContactManager: preview_frame fast path does not spam status listeners", async () => {
+  let savedSettings: EyeContactSettings = { ...DEFAULT_EYE_CONTACT_SETTINGS };
+  const spawned: FakeEngineProc[] = [];
+  let statusObj = baseStatus();
+
+  const manager = new EyeContactManager({
+    platform: "linux",
+    requestTimeoutMs: 500,
+    readyTimeoutMs: 500,
+    getSettings: () => savedSettings,
+    saveSettings: (patch) => {
+      savedSettings = { ...savedSettings, ...patch };
+    },
+    resolvePaths: () => ({
+      engineDir: "/fake/eye-contact",
+      scriptPath: "/fake/eye-contact/service.py",
+      modelsDir: "/fake/eye-contact/models",
+      pythonPath: "/fake/python",
+      dataDir: "/tmp/eave-ec-preview-test",
+      lockPath: "/tmp/eave-ec-preview-test/engine.lock",
+      engineSource: "workspace",
+      pythonReady: true,
+      available: true,
+    }),
+    spawnFn: (() => {
+      const p = new FakeEngineProc((msg, proc) => {
+        if (msg.cmd === "configure") {
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "set_preview") {
+          statusObj = { ...statusObj, preview_active: Boolean(msg.enabled) };
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "shutdown") {
+          proc.emitJson({ id: msg.id, ok: true });
+          proc.kill("SIGTERM");
+        }
+      });
+      spawned.push(p);
+      queueMicrotask(() => p.emitJson({ event: "ready", version: "2.0.0", status: statusObj }));
+      return p as unknown as ChildProcessByStdio<Writable, Readable, Readable>;
+    }) as typeof import("node:child_process").spawn,
+  });
+
+  await manager.initAutoStandby();
+
+  let statusEvents = 0;
+  const previewFrames: Array<{ jpeg: string; compare: boolean; mirror: boolean; width: number; height: number; yaw: number }> = [];
+  const offStatus = manager.subscribe(() => {
+    statusEvents += 1;
+  });
+  const offPreview = manager.subscribePreview((frame) => {
+    previewFrames.push({
+      jpeg: frame.jpeg,
+      compare: frame.compare,
+      mirror: frame.mirror,
+      width: frame.width,
+      height: frame.height,
+      yaw: frame.gaze.yaw,
+    });
+  });
+
+  const startRes = await manager.setPreview(true, { compare: true, mirror: true, fps: 10 });
+  assert.equal(startRes.ok, true);
+  assert.equal(manager.getSnapshot().previewActive, true);
+  assert.equal(spawned[0].commands.at(-1)?.cmd, "set_preview");
+  assert.equal(spawned[0].commands.at(-1)?.compare, true);
+  assert.equal(spawned[0].commands.at(-1)?.fps, 10);
+
+  const baselineStatusEvents = statusEvents;
+  for (let i = 0; i < 5; i += 1) {
+    spawned[0].emitJson({
+      event: "preview_frame",
+      jpeg: `ZmFrZS0ke2l9`,
+      compare: true,
+      mirror: true,
+      width: 640,
+      height: 240,
+      gaze: { face_detected: true, blinking: false, looking_at_camera: true, yaw: 0.05, pitch: -0.02 },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(previewFrames.length, 5);
+  assert.equal(previewFrames[0].width, 640);
+  assert.equal(previewFrames[0].height, 240);
+  assert.equal(previewFrames[0].yaw, 0.05);
+  assert.equal(statusEvents, baselineStatusEvents, "preview_frame must not trigger status listeners");
+
+  const stopRes = await manager.setPreview(false, { stopCapture: true });
+  assert.equal(stopRes.ok, true);
+  assert.equal(manager.getSnapshot().previewActive, false);
+  assert.equal(spawned[0].commands.at(-1)?.stop_capture, true);
+
+  offStatus();
+  offPreview();
+  await manager.shutdown();
+});
+
+test("EyeContactManager: training lifecycle emits progress, persists neural mode on completion, and supports cancel/reset", async () => {
+  let savedSettings: EyeContactSettings = { ...DEFAULT_EYE_CONTACT_SETTINGS, mode: "geometric" };
+  const spawned: FakeEngineProc[] = [];
+  let statusObj = baseStatus({
+    mode: "geometric",
+    neural_model_info: {
+      source: "bundled",
+      path: "/fake/eye-contact/models/gaze_correction.pth",
+    },
+  });
+
+  const manager = new EyeContactManager({
+    platform: "linux",
+    requestTimeoutMs: 500,
+    readyTimeoutMs: 500,
+    getSettings: () => savedSettings,
+    saveSettings: (patch) => {
+      savedSettings = { ...savedSettings, ...patch };
+    },
+    resolvePaths: () => ({
+      engineDir: "/fake/eye-contact",
+      scriptPath: "/fake/eye-contact/service.py",
+      modelsDir: "/fake/eye-contact/models",
+      pythonPath: "/fake/python",
+      dataDir: "/tmp/eave-ec-train-test",
+      lockPath: "/tmp/eave-ec-train-test/engine.lock",
+      engineSource: "workspace",
+      pythonReady: true,
+      available: true,
+    }),
+    spawnFn: (() => {
+      const p = new FakeEngineProc((msg, proc) => {
+        if (msg.cmd === "configure") {
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "train_start") {
+          statusObj = { ...statusObj, training_active: true, preview_active: true };
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "train_cancel") {
+          statusObj = { ...statusObj, training_active: false };
+          proc.emitJson({ event: "training_progress", phase: "cancelled", progress: 0, message: "Cancelled" });
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "train_reset_model") {
+          statusObj = {
+            ...statusObj,
+            neural_model_info: {
+              source: "bundled",
+              path: "/fake/eye-contact/models/gaze_correction.pth",
+            },
+          };
+          proc.emitJson({ id: msg.id, ok: true, status: statusObj });
+        } else if (msg.cmd === "shutdown") {
+          proc.emitJson({ id: msg.id, ok: true });
+          proc.kill("SIGTERM");
+        }
+      });
+      spawned.push(p);
+      queueMicrotask(() => p.emitJson({ event: "ready", version: "2.0.0", status: statusObj }));
+      return p as unknown as ChildProcessByStdio<Writable, Readable, Readable>;
+    }) as typeof import("node:child_process").spawn,
+  });
+
+  await manager.initAutoStandby();
+
+  const phases: string[] = [];
+  const offTrain = manager.subscribeTraining((progress) => phases.push(progress.phase));
+
+  const startRes = await manager.trainStart();
+  assert.equal(startRes.ok, true);
+  assert.equal(manager.getSnapshot().previewActive, true);
+
+  spawned[0].emitJson({
+    event: "training_progress",
+    phase: "collecting",
+    progress: 0.25,
+    step: "Look straight at your camera",
+    remaining_s: 3.0,
+    pairs: 24,
+    message: "Collecting gaze samples…",
+  });
+  spawned[0].emitJson({
+    event: "training_progress",
+    phase: "training",
+    progress: 0.85,
+    pairs: 120,
+    message: "Fine-tuning personal model…",
+  });
+  spawned[0].emitJson({
+    event: "training_progress",
+    phase: "completed",
+    progress: 1.0,
+    pairs: 120,
+    val_loss: 0.012,
+    baseline_loss: 0.025,
+    message: "Personal neural model ready.",
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(phases, ["collecting", "training", "completed"]);
+  assert.equal(savedSettings.mode, "neural", "completed training should persist mode=neural");
+  assert.equal(manager.getSnapshot().training?.phase, "completed");
+
+  const cancelRes = await manager.trainCancel();
+  assert.equal(cancelRes.ok, true);
+  assert.equal(phases.at(-1), "cancelled");
+
+  const resetRes = await manager.trainResetModel();
+  assert.equal(resetRes.ok, true);
+  assert.equal(spawned[0].commands.at(-1)?.cmd, "train_reset_model");
+
+  offTrain();
+  await manager.shutdown();
+});
+
 test("linuxSystemAudio: hasExecutableInPath resolves executable without spawning which", () => {
   const dir = mkdtempSync(join(tmpdir(), "eave-path-test-"));
   try {

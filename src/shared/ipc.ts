@@ -66,7 +66,13 @@ export const IPC = {
   eyeContactSetSessionActive: "eye-contact:set-session-active",
   eyeContactCalibrate: "eye-contact:calibrate",
   eyeContactSetVirtcam: "eye-contact:set-virtcam",
+  eyeContactSetPreview: "eye-contact:set-preview",
+  eyeContactTrainStart: "eye-contact:train-start",
+  eyeContactTrainCancel: "eye-contact:train-cancel",
+  eyeContactTrainResetModel: "eye-contact:train-reset-model",
   eyeContactStatusChanged: "eye-contact:status-changed",
+  eyeContactPreviewFrame: "eye-contact:preview-frame",
+  eyeContactTrainingProgress: "eye-contact:training-progress",
 
   // tts (local neural Kokoro, system, & optional cloud speech synthesis)
   ttsGetStatus: "tts:get-status",
