@@ -7,7 +7,10 @@ import {
   prepareTextForSpeech,
   resolveVoiceWithFallback,
   splitSpeechChunks,
+  wrapPcm16MonoAsWav,
   type CloudTtsProviderId,
+  type NeuTtsStreamChunk,
+  type NeuTtsVoiceProfile,
   type TtsPlaybackSnapshot,
   type TtsProviderId,
   type TtsSettings,
@@ -65,9 +68,47 @@ export interface TtsBackendBridge {
     errorCode?: string;
   }>;
   cancelKokoro?: (requestId?: string) => void;
+  synthesizeNeuTts?: (req: {
+    requestId: string;
+    text: string;
+    voice: string;
+    language?: string;
+    rate: number;
+  }) => Promise<{
+    ok: boolean;
+    started?: boolean;
+    cancelled?: boolean;
+    error?: string;
+    code?: string;
+  }>;
+  cancelNeuTts?: (requestId?: string) => void;
+  onNeuTtsAudioChunk?: (cb: (chunk: NeuTtsStreamChunk) => void) => () => void;
   getStatus: () => Promise<{
     systemBackendAvailable: boolean;
+    neuttsProfiles?: NeuTtsVoiceProfile[];
   }>;
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  if (typeof atob === "function") {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  return new Uint8Array(Buffer.from(b64, "base64"));
+}
+
+function pcm16BytesToFloat32(pcmBytes: Uint8Array): Float32Array<ArrayBuffer> {
+  const count = Math.floor(pcmBytes.byteLength / 2);
+  const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, count * 2);
+  const out = new Float32Array(new ArrayBuffer(count * 4));
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return out;
 }
 
 export interface TtsControllerDeps {
@@ -116,9 +157,15 @@ export class TtsController {
   private chunks: string[] = [];
   private activeCloudRequestIds = new Set<string>();
   private activeKokoroRequestIds = new Set<string>();
+  private activeNeuTtsRequestIds = new Set<string>();
   private activeAudio: HTMLAudioElement | null = null;
   private activeBlobUrl: string | null = null;
   private activeChunkWaitResolve: ((ok: boolean) => void) | null = null;
+  private streamCtx: AudioContext | null = null;
+  private streamGain: GainNode | null = null;
+  private streamSources = new Set<AudioBufferSourceNode>();
+  private streamUnsub: (() => void) | null = null;
+  private streamNextStartTime = 0;
   private paused = false;
 
   private readonly customBridge?: TtsBackendBridge | null;
@@ -190,6 +237,49 @@ export class TtsController {
       this.activeChunkWaitResolve = null;
       resolve(false);
     }
+    if (this.streamUnsub) {
+      try {
+        this.streamUnsub();
+      } catch {
+        // Ignore unsubscribe error.
+      }
+      this.streamUnsub = null;
+    }
+    for (const src of this.streamSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore stop errors on already-ended nodes.
+      }
+    }
+    this.streamSources.clear();
+    this.streamNextStartTime = 0;
+  }
+
+  private ensureStreamAudioContext(volume: number): { ctx: AudioContext; gain: GainNode } | null {
+    if (typeof window === "undefined") return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      if (!this.streamCtx || this.streamCtx.state === "closed") {
+        this.streamCtx = new AudioCtx();
+        this.streamGain = this.streamCtx.createGain();
+        this.streamGain.connect(this.streamCtx.destination);
+      }
+      if (this.streamCtx.state === "suspended") {
+        void this.streamCtx.resume().catch(() => undefined);
+      }
+      if (this.streamGain) {
+        this.streamGain.gain.value = Math.max(0.1, Math.min(1.0, volume));
+      }
+      return this.streamGain ? { ctx: this.streamCtx, gain: this.streamGain } : null;
+    } catch {
+      return null;
+    }
   }
 
   private cancelHardwarePlayback(): void {
@@ -203,6 +293,10 @@ export class TtsController {
       bridge?.cancelKokoro?.(reqId);
     }
     this.activeKokoroRequestIds.clear();
+    for (const reqId of this.activeNeuTtsRequestIds) {
+      bridge?.cancelNeuTts?.(reqId);
+    }
+    this.activeNeuTtsRequestIds.clear();
 
     if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis) {
       try {
@@ -282,11 +376,13 @@ export class TtsController {
 
     const provider: TtsProviderId = ttsCfg.provider;
     const chunkMax =
-      provider === "kokoro"
-        ? 180
-        : isCloudTtsProvider(provider)
-          ? 1000
-          : 260;
+      provider === "neutts"
+        ? 240
+        : provider === "kokoro"
+          ? 180
+          : isCloudTtsProvider(provider)
+            ? 1000
+            : 260;
     const chunks = splitSpeechChunks(clean, chunkMax);
     if (chunks.length === 0) {
       this.setSnapshot({
@@ -308,9 +404,9 @@ export class TtsController {
     this.activeSessionKey = opts?.sessionKey ?? null;
     this.chunks = chunks;
 
-    // Pre-check voice fallback for providers with static catalogs.
+    // Pre-check voice fallback for providers with static catalogs (cloned NeuTTS voices resolved in engine).
     let initialFallbackNotice: string | null = null;
-    if (provider !== "system") {
+    if (provider !== "system" && provider !== "neutts") {
       const resolution = resolveVoiceWithFallback(
         provider,
         ttsCfg.voice || "",
@@ -321,7 +417,8 @@ export class TtsController {
       }
     }
 
-    const asyncBufferProvider = provider === "kokoro" || isCloudTtsProvider(provider);
+    const asyncBufferProvider =
+      provider === "neutts" || provider === "kokoro" || isCloudTtsProvider(provider);
 
     this.setSnapshot({
       activeId: id,
@@ -565,6 +662,7 @@ export class TtsController {
       Math.min(1.25, typeof ttsCfg.pitch === "number" && Number.isFinite(ttsCfg.pitch) ? ttsCfg.pitch : 1.0),
     );
 
+    const isStreamingNeuTts = this.activeProvider === "neutts";
     const isBufferedNeural =
       this.activeProvider === "kokoro" || isCloudTtsProvider(this.activeProvider);
 
@@ -576,14 +674,25 @@ export class TtsController {
       const chunkText = this.chunks[idx];
       this.setSnapshot({
         activeId: id,
-        status: isBufferedNeural ? "loading" : "playing",
+        status: isBufferedNeural || isStreamingNeuTts ? "loading" : "playing",
         chunkIndex: idx,
         totalChunks: this.chunks.length,
         error: null,
         errorAction: undefined,
       });
 
-      if (isBufferedNeural) {
+      if (isStreamingNeuTts) {
+        const streamOk = await this.playNeuTtsChunkStream(
+          mySeq,
+          chunkText,
+          ttsCfg,
+          volume,
+        );
+        if (this.playSeq !== mySeq || this.paused) return;
+        if (!streamOk) {
+          return;
+        }
+      } else if (isBufferedNeural) {
         const synth =
           prefetchedPromise && prefetchedIndex === idx
             ? await prefetchedPromise
@@ -642,6 +751,7 @@ export class TtsController {
           synth.audio,
           synth.mimeType || "audio/mpeg",
           volume,
+          ttsCfg.rate || 1.0,
         );
         if (this.playSeq !== mySeq || this.paused) return;
         if (!playedOk) {
@@ -728,11 +838,193 @@ export class TtsController {
     }
   }
 
+  private async playNeuTtsChunkStream(
+    mySeq: number,
+    chunkText: string,
+    ttsCfg: TtsSettings,
+    volume: number,
+  ): Promise<boolean> {
+    const bridge = this.getBridge();
+    if (!bridge?.synthesizeNeuTts || !bridge.onNeuTtsAudioChunk) {
+      this.setSnapshot({
+        status: "error",
+        error: "NeuTTS streaming bridge is unavailable.",
+        errorAction: "open-tts-settings",
+      });
+      return false;
+    }
+
+    const requestId = `tts-neutts-${crypto.randomUUID()}`;
+    const rate = Math.max(0.5, Math.min(2.0, ttsCfg.rate || 1.0));
+    const webAudio = this.ensureStreamAudioContext(volume);
+    const fallbackPcmParts: Uint8Array[] = [];
+    let fallbackSampleRate = 24_000;
+    let gotFirstChunk = false;
+    let streamDone = false;
+    let streamError: string | null = null;
+    let streamCancelled = false;
+    let pendingSources = 0;
+
+    this.activeNeuTtsRequestIds.add(requestId);
+    this.streamNextStartTime = 0;
+
+    const finished = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const settle = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.streamUnsub) {
+          this.streamUnsub();
+          this.streamUnsub = null;
+        }
+        this.activeNeuTtsRequestIds.delete(requestId);
+        resolve(ok);
+      };
+
+      this.activeChunkWaitResolve = (ok) => settle(ok);
+
+      const maybeFinishAfterAudio = (): void => {
+        if (streamDone && pendingSources <= 0) {
+          settle(!streamError && !streamCancelled);
+        }
+      };
+
+      this.streamUnsub = bridge.onNeuTtsAudioChunk!((ev: NeuTtsStreamChunk) => {
+        if (ev.requestId !== requestId) return;
+        if (this.playSeq !== mySeq || this.paused) {
+          streamCancelled = true;
+          bridge.cancelNeuTts?.(requestId);
+          settle(false);
+          return;
+        }
+
+        if (ev.event === "audio_chunk" && ev.pcm16B64) {
+          const pcmBytes = decodeBase64ToBytes(ev.pcm16B64);
+          const sr = ev.sampleRate || 24_000;
+          fallbackSampleRate = sr;
+
+          if (!gotFirstChunk) {
+            gotFirstChunk = true;
+            this.setSnapshot({ status: "playing" });
+          }
+
+          if (webAudio) {
+            try {
+              const floatSamples = pcm16BytesToFloat32(pcmBytes);
+              const buffer = webAudio.ctx.createBuffer(1, floatSamples.length, sr);
+              buffer.copyToChannel(floatSamples, 0);
+              const src = webAudio.ctx.createBufferSource();
+              src.buffer = buffer;
+              src.playbackRate.value = rate;
+              src.connect(webAudio.gain);
+
+              const now = webAudio.ctx.currentTime;
+              const startAt = Math.max(now + 0.015, this.streamNextStartTime || now + 0.015);
+              const duration = buffer.duration / rate;
+              this.streamNextStartTime = startAt + duration;
+
+              pendingSources += 1;
+              this.streamSources.add(src);
+              src.onended = () => {
+                this.streamSources.delete(src);
+                pendingSources = Math.max(0, pendingSources - 1);
+                maybeFinishAfterAudio();
+              };
+              src.start(startAt);
+            } catch {
+              fallbackPcmParts.push(pcmBytes);
+            }
+          } else {
+            fallbackPcmParts.push(pcmBytes);
+          }
+          return;
+        }
+
+        if (ev.event === "audio_done") {
+          streamDone = true;
+          streamCancelled = Boolean(ev.cancelled);
+          if (ev.usedFallback && !this.snapshot.fallbackNotice) {
+            this.setSnapshot({
+              fallbackNotice: `Requested voice unavailable; speaking with ${ev.fallbackVoiceId || "nora"}.`,
+            });
+          }
+          if (!ev.ok && !ev.cancelled) {
+            streamError = ev.error || "NeuTTS synthesis failed.";
+            settle(false);
+            return;
+          }
+          if (streamCancelled) {
+            settle(false);
+            return;
+          }
+          if (!webAudio || fallbackPcmParts.length > 0) {
+            settle(true);
+            return;
+          }
+          maybeFinishAfterAudio();
+        }
+      });
+
+      void bridge
+        .synthesizeNeuTts!({
+          requestId,
+          text: chunkText,
+          voice: ttsCfg.voice || "nora",
+          language: ttsCfg.neuttsLanguage || "en",
+          rate,
+        })
+        .then((res) => {
+          if (this.playSeq !== mySeq || this.paused) {
+            settle(false);
+            return;
+          }
+          if (!res.ok) {
+            streamError = res.cancelled ? null : res.error || "NeuTTS synthesis failed.";
+            streamCancelled = Boolean(res.cancelled);
+            settle(false);
+          }
+        })
+        .catch((err) => {
+          streamError = err instanceof Error ? err.message : "NeuTTS synthesis failed.";
+          settle(false);
+        });
+    });
+
+    if (this.playSeq !== mySeq || this.paused || streamCancelled) {
+      return false;
+    }
+
+    if (streamError) {
+      this.cancelHardwarePlayback();
+      this.setSnapshot({
+        status: "error",
+        error: streamError,
+        errorAction: "open-tts-settings",
+      });
+      return false;
+    }
+
+    if (fallbackPcmParts.length > 0) {
+      const totalBytes = fallbackPcmParts.reduce((acc, p) => acc + p.byteLength, 0);
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const p of fallbackPcmParts) {
+        merged.set(p, offset);
+        offset += p.byteLength;
+      }
+      const wav = wrapPcm16MonoAsWav(merged, fallbackSampleRate);
+      return this.playAudioBytes(mySeq, wav, "audio/wav", volume, rate);
+    }
+
+    return finished;
+  }
+
   private async playAudioBytes(
     mySeq: number,
     bytes: Uint8Array,
     mimeType: string,
     volume: number,
+    playbackRate = 1.0,
   ): Promise<boolean> {
     this.cleanupAudioElement();
     if (typeof Blob === "undefined" || typeof URL === "undefined") {
@@ -746,6 +1038,9 @@ export class TtsController {
 
     const audio = this.createAudioFn ? this.createAudioFn(url) : new Audio(url);
     audio.volume = Math.max(0.1, Math.min(1.0, volume));
+    if (typeof audio.playbackRate === "number") {
+      audio.playbackRate = Math.max(0.5, Math.min(2.0, playbackRate));
+    }
     this.activeAudio = audio;
     this.setSnapshot({ status: "playing" });
 

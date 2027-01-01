@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeErrorText } from "@shared/feedback";
 import {
   DEFAULT_TTS_SETTINGS,
   GEMINI_TTS_MODELS,
   GROQ_TTS_MODELS,
+  NEUTTS_APPROX_DOWNLOAD_MB,
+  NEUTTS_APPROX_RAM_GB,
+  NEUTTS_SUPPORTED_LANGUAGES,
   OPENAI_TTS_MODELS,
+  encodeFloat32MonoAsWav,
   getDefaultModelForProvider,
   getDefaultVoiceForProvider,
   getVoicesForProvider,
@@ -12,6 +16,8 @@ import {
   isPitchSupportedForTtsProvider,
   type CloudTtsProviderId,
   type KokoroInstallProgress,
+  type NeuTtsInstallProgress,
+  type NeuTtsVoiceProfile,
   type TtsPlaybackSnapshot,
   type TtsProviderId,
   type TtsSettings,
@@ -170,6 +176,33 @@ export function VoiceSettingsPanel({
   const [kokoroProgress, setKokoroProgress] = useState<KokoroInstallProgress | null>(null);
   const [kokoroBusy, setKokoroBusy] = useState(false);
 
+  // NeuTTS Mini 1 state
+  const [neuttsProgress, setNeuttsProgress] = useState<NeuTtsInstallProgress | null>(null);
+  const [neuttsBusy, setNeuttsBusy] = useState(false);
+  const [neuttsProfiles, setNeuttsProfiles] = useState<NeuTtsVoiceProfile[]>([]);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneLanguage, setCloneLanguage] = useState("en");
+  const [cloneTranscript, setCloneTranscript] = useState(
+    "Hello, I am recording a short voice sample for Eave so it can read my interview notes clearly and naturally.",
+  );
+  const [cloneWavPath, setCloneWavPath] = useState<string | null>(null);
+  const [cloneWavFileName, setCloneWavFileName] = useState<string | null>(null);
+  const [cloneWavBytes, setCloneWavBytes] = useState<Uint8Array | null>(null);
+  const [clonePreviewUrl, setClonePreviewUrl] = useState<string | null>(null);
+  const [cloneBusy, setCloneBusy] = useState(false);
+  const [cloneWarnings, setCloneWarnings] = useState<string[]>([]);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editingProfileName, setEditingProfileName] = useState("");
+
+  const recCtxRef = useRef<AudioContext | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const recProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const recChunksRef = useRef<Float32Array[]>([]);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   useEffect(() => {
     const off = window.eave?.tts?.onKokoroProgress?.((p) => {
       setKokoroProgress(p);
@@ -178,18 +211,43 @@ export function VoiceSettingsPanel({
         onRefreshStatus();
       }
     });
+    const offNeu = window.eave?.tts?.onNeuTtsProgress?.((p) => {
+      setNeuttsProgress(p);
+      if (p.state === "ready" || p.state === "cancelled" || p.state === "error") {
+        setNeuttsBusy(false);
+        onRefreshStatus();
+      }
+    });
     return () => {
       off?.();
+      offNeu?.();
     };
   }, [onRefreshStatus]);
+
+  useEffect(() => {
+    if (ttsStatus?.neuttsProfiles) {
+      setNeuttsProfiles(ttsStatus.neuttsProfiles);
+    }
+  }, [ttsStatus?.neuttsProfiles]);
+
+  useEffect(() => {
+    return () => {
+      if (clonePreviewUrl && typeof URL !== "undefined") {
+        URL.revokeObjectURL(clonePreviewUrl);
+      }
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+      recStreamRef.current?.getTracks().forEach((t) => t.stop());
+      void recCtxRef.current?.close().catch(() => undefined);
+    };
+  }, [clonePreviewUrl]);
 
   const provider = ttsCfg.provider;
   const availableVoices = useMemo(() => {
     const fromStatus = ttsStatus?.provider === provider ? ttsStatus.availableVoices : undefined;
     return fromStatus && fromStatus.length > 0
       ? fromStatus
-      : getVoicesForProvider(provider, ttsStatus?.systemVoices ?? []);
-  }, [ttsStatus, provider]);
+      : getVoicesForProvider(provider, ttsStatus?.systemVoices ?? [], neuttsProfiles);
+  }, [ttsStatus, provider, neuttsProfiles]);
 
   const activeVoiceId = useMemo(() => {
     if (ttsCfg.voice) return ttsCfg.voice;
@@ -222,6 +280,13 @@ export function VoiceSettingsPanel({
     kokoroBusy ||
     kokoroStatus?.state === "downloading" ||
     kokoroStatus?.state === "verifying";
+
+  const neuttsStatus = ttsStatus?.neuttsStatus;
+  const neuttsReady = neuttsStatus?.state === "ready";
+  const neuttsInstalling =
+    neuttsBusy ||
+    neuttsStatus?.state === "downloading" ||
+    neuttsStatus?.state === "verifying";
 
   const cloudMeta = isCloudTtsProvider(provider) ? CLOUD_KEY_METADATA[provider] : null;
   const cloudKeyConfigured =
@@ -306,6 +371,251 @@ export function VoiceSettingsPanel({
     feedback.info("Kokoro voice pack removed", "kokoro:deleted");
   };
 
+  const refreshNeuTtsProfiles = async (): Promise<void> => {
+    try {
+      const list = await window.eave?.tts?.neuttsListProfiles?.();
+      if (Array.isArray(list)) setNeuttsProfiles(list);
+    } catch {
+      // Ignore refresh error.
+    }
+  };
+
+  const handleInstallNeuTts = async (): Promise<void> => {
+    if (!window.eave?.tts?.neuttsInstall) return;
+    setNeuttsBusy(true);
+    setNeuttsProgress({
+      state: "downloading",
+      progressPct: 3,
+      downloadedBytes: 0,
+      totalBytes: (neuttsStatus?.approxDownloadMb ?? NEUTTS_APPROX_DOWNLOAD_MB) * 1024 * 1024,
+      message: "Preparing NeuTTS Mini 1 (~128 MB)...",
+    });
+    try {
+      const res = await window.eave.tts.neuttsInstall();
+      if (res.ok) {
+        feedback.success(
+          `NeuTTS Mini 1 installed offline (${res.smokeLatencyMs ? `${Math.round(res.smokeLatencyMs / 100) / 10}s check` : "verified"})`,
+          "neutts:installed",
+        );
+      } else if (!res.cancelled && res.error) {
+        feedback.error(sanitizeErrorText(res.error), "neutts:install-error");
+      }
+    } catch (err) {
+      feedback.error(
+        sanitizeErrorText(err) || "Could not install NeuTTS Mini 1.",
+        "neutts:install-error",
+      );
+    } finally {
+      setNeuttsBusy(false);
+      onRefreshStatus();
+      void refreshNeuTtsProfiles();
+    }
+  };
+
+  const handleVerifyNeuTts = async (): Promise<void> => {
+    if (!window.eave?.tts?.neuttsVerify) return;
+    setNeuttsBusy(true);
+    try {
+      const res = await window.eave.tts.neuttsVerify();
+      if (res.ok) {
+        feedback.success(
+          `NeuTTS Mini 1 verified offline (${res.smokeLatencyMs ? `${res.smokeLatencyMs} ms` : "ok"})`,
+          "neutts:verified",
+        );
+      } else {
+        feedback.error(sanitizeErrorText(res.error || "Verification failed."), "neutts:verify-error");
+      }
+    } finally {
+      setNeuttsBusy(false);
+      onRefreshStatus();
+    }
+  };
+
+  const handleDeleteNeuTts = async (): Promise<void> => {
+    if (!window.eave?.tts?.neuttsDeleteModel) return;
+    ttsController.stop();
+    setNeuttsProgress(null);
+    await window.eave.tts.neuttsDeleteModel();
+    onRefreshStatus();
+    feedback.info("NeuTTS Mini 1 download removed", "neutts:deleted");
+  };
+
+  const stopSampleRecording = (): void => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    const ctx = recCtxRef.current;
+    const sampleRate = ctx?.sampleRate || 16_000;
+    try {
+      recProcessorRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect error.
+    }
+    recProcessorRef.current = null;
+    recStreamRef.current?.getTracks().forEach((t) => t.stop());
+    recStreamRef.current = null;
+    void ctx?.close().catch(() => undefined);
+    recCtxRef.current = null;
+    setRecording(false);
+
+    const chunks = recChunksRef.current;
+    recChunksRef.current = [];
+    if (chunks.length === 0) return;
+    const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const wavBytes = encodeFloat32MonoAsWav(merged, sampleRate);
+    setCloneWavBytes(wavBytes);
+    setCloneWavPath(null);
+    setCloneWavFileName(`recorded-${Math.round(totalLen / sampleRate)}s.wav`);
+    setCloneError(null);
+    setCloneWarnings([]);
+    if (clonePreviewUrl && typeof URL !== "undefined") {
+      URL.revokeObjectURL(clonePreviewUrl);
+    }
+    if (typeof Blob !== "undefined" && typeof URL !== "undefined") {
+      const copy = new Uint8Array(wavBytes.byteLength);
+      copy.set(wavBytes);
+      setClonePreviewUrl(URL.createObjectURL(new Blob([copy], { type: "audio/wav" })));
+    }
+  };
+
+  const startSampleRecording = async (): Promise<void> => {
+    if (recording) {
+      stopSampleRecording();
+      return;
+    }
+    setCloneError(null);
+    setCloneWarnings([]);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      recChunksRef.current = [];
+      processor.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        recChunksRef.current.push(new Float32Array(input));
+      };
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      recCtxRef.current = ctx;
+      recStreamRef.current = stream;
+      recProcessorRef.current = processor;
+      setRecording(true);
+      setRecordSeconds(0);
+      const startedAt = Date.now();
+      recTimerRef.current = setInterval(() => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        setRecordSeconds(elapsed);
+        if (elapsed >= 18) {
+          stopSampleRecording();
+        }
+      }, 200);
+    } catch (err) {
+      setCloneError(sanitizeErrorText(err) || "Microphone access is required to record a sample.");
+    }
+  };
+
+  const handlePickSampleWav = async (): Promise<void> => {
+    if (!window.eave?.tts?.neuttsPickAudioSample) return;
+    const res = await window.eave.tts.neuttsPickAudioSample();
+    if (res.cancelled || !res.filePath) return;
+    setCloneWavPath(res.filePath);
+    setCloneWavFileName(res.fileName || "sample.wav");
+    setCloneWavBytes(null);
+    setCloneError(null);
+    setCloneWarnings([]);
+    if (clonePreviewUrl && typeof URL !== "undefined") {
+      URL.revokeObjectURL(clonePreviewUrl);
+      setClonePreviewUrl(null);
+    }
+  };
+
+  const handleCloneVoice = async (): Promise<void> => {
+    if (!window.eave?.tts?.neuttsCloneVoice) return;
+    const name = cloneName.trim();
+    const transcript = cloneTranscript.trim();
+    if (!name) {
+      setCloneError("Give your cloned voice a short name.");
+      return;
+    }
+    if (!transcript) {
+      setCloneError("Enter the exact words spoken in the sample.");
+      return;
+    }
+    if (!cloneWavPath && !cloneWavBytes) {
+      setCloneError("Record a 5–8 second sample or import a .wav file first.");
+      return;
+    }
+    setCloneBusy(true);
+    setCloneError(null);
+    setCloneWarnings([]);
+    try {
+      const res = await window.eave.tts.neuttsCloneVoice({
+        name,
+        transcript,
+        language: cloneLanguage,
+        ...(cloneWavPath ? { wavPath: cloneWavPath } : {}),
+        ...(cloneWavBytes ? { wavBytes: cloneWavBytes } : {}),
+      });
+      if (!res.ok || !res.profile) {
+        setCloneError(res.error || "Could not create cloned voice.");
+        return;
+      }
+      setCloneWarnings(res.warnings ?? []);
+      setCloneName("");
+      await refreshNeuTtsProfiles();
+      onRefreshStatus();
+      await savePatch({ tts: { voice: res.profile.id, neuttsLanguage: res.profile.language } });
+      feedback.success(`Cloned voice "${res.profile.name}" ready offline`, "neutts:cloned");
+    } catch (err) {
+      setCloneError(sanitizeErrorText(err) || "Could not create cloned voice.");
+    } finally {
+      setCloneBusy(false);
+    }
+  };
+
+  const handleRenameProfile = async (id: string): Promise<void> => {
+    const clean = editingProfileName.trim();
+    if (!clean || !window.eave?.tts?.neuttsRenameProfile) return;
+    const res = await window.eave.tts.neuttsRenameProfile(id, clean);
+    if (res.ok) {
+      if (res.profiles) setNeuttsProfiles(res.profiles);
+      else await refreshNeuTtsProfiles();
+      setEditingProfileId(null);
+      setEditingProfileName("");
+      onRefreshStatus();
+    } else if (res.error) {
+      feedback.error(res.error, "neutts:rename-error");
+    }
+  };
+
+  const handleDeleteProfile = async (profile: NeuTtsVoiceProfile): Promise<void> => {
+    if (!window.eave?.tts?.neuttsDeleteProfile) return;
+    if (activeVoiceId === profile.id) {
+      ttsController.stop();
+      await savePatch({ tts: { voice: getDefaultVoiceForProvider("neutts") } });
+    }
+    const res = await window.eave.tts.neuttsDeleteProfile(profile.id);
+    if (res.ok) {
+      if (res.profiles) setNeuttsProfiles(res.profiles);
+      else await refreshNeuTtsProfiles();
+      onRefreshStatus();
+      feedback.info(`Deleted cloned voice "${profile.name}"`, "neutts:profile-deleted");
+    }
+  };
+
   const handleRestoreDefaults = async (): Promise<void> => {
     ttsController.stop();
     const ok = await savePatch(
@@ -321,6 +631,8 @@ export function VoiceSettingsPanel({
           autoReadVoiceReplies: DEFAULT_TTS_SETTINGS.autoReadVoiceReplies,
           autoSubmitOnPause: DEFAULT_TTS_SETTINGS.autoSubmitOnPause,
           pauseSilenceMs: DEFAULT_TTS_SETTINGS.pauseSilenceMs,
+          neuttsThreads: DEFAULT_TTS_SETTINGS.neuttsThreads,
+          neuttsLanguage: DEFAULT_TTS_SETTINGS.neuttsLanguage,
         },
       },
       { toast: "Voice and read-aloud settings restored to defaults", dedupeKey: "tts:defaults" },
@@ -343,13 +655,15 @@ export function VoiceSettingsPanel({
         <div className="flex items-center justify-between gap-2">
           <h3 className="font-subheading text-ink-primary">Reading voice engine</h3>
           <span className="font-caption2 text-ink-muted">
-            {provider === "kokoro"
-              ? "Local Neural · Offline"
-              : isCloudTtsProvider(provider)
-                ? "Cloud Neural · HD"
-                : ttsStatus?.systemQualityHint === "robotic"
-                  ? "OS Basic Synth"
-                  : "OS Standard"}
+            {provider === "neutts"
+              ? "Local Neural · Streaming & Cloning"
+              : provider === "kokoro"
+                ? "Local Neural · Offline"
+                : isCloudTtsProvider(provider)
+                  ? "Cloud Neural · HD"
+                  : ttsStatus?.systemQualityHint === "robotic"
+                    ? "OS Basic Synth"
+                    : "OS Standard"}
           </span>
         </div>
 
@@ -363,6 +677,7 @@ export function VoiceSettingsPanel({
               value={provider}
               onChange={(e) => void handleProviderChange(e.target.value as TtsProviderId)}
               options={[
+                ["neutts", "NeuTTS Mini 1 (Free · Offline · Streaming & Voice Cloning)"],
                 ["kokoro", "Kokoro Local Neural (Free · Offline · 27 human-like US/UK voices)"],
                 ["openai", "OpenAI Cloud Neural (Natural HD · requires OpenAI key)"],
                 ["gemini", "Google Gemini Cloud Neural (Natural voices · requires Gemini key)"],
@@ -383,13 +698,15 @@ export function VoiceSettingsPanel({
               }
               compact
               title={
-                provider === "kokoro"
-                  ? "Kokoro-82M Local Neural Voice"
-                  : provider === "system"
-                    ? ttsStatus.systemBackendLabel
-                    : cloudMeta
-                      ? `${cloudMeta.label} Cloud Speech`
-                      : "Speech engine"
+                provider === "neutts"
+                  ? "NeuTTS Mini 1 Local Voice"
+                  : provider === "kokoro"
+                    ? "Kokoro-82M Local Neural Voice"
+                    : provider === "system"
+                      ? ttsStatus.systemBackendLabel
+                      : cloudMeta
+                        ? `${cloudMeta.label} Cloud Speech`
+                        : "Speech engine"
               }
               message={ttsStatus.detail}
               action={
@@ -397,10 +714,10 @@ export function VoiceSettingsPanel({
                   <Button
                     variant="secondary"
                     size="xs"
-                    onClick={() => void handleProviderChange("kokoro")}
+                    onClick={() => void handleProviderChange("neutts")}
                   >
                     <Sparkles size={12} strokeWidth={ICON_STROKE} />
-                    <span>Use Kokoro Neural (Free)</span>
+                    <span>Try NeuTTS Mini 1 (Free)</span>
                   </Button>
                 ) : undefined
               }
@@ -412,8 +729,333 @@ export function VoiceSettingsPanel({
               tone="info"
               compact
               title="Text-to-speech runs independently of NVIDIA NIM"
-              message="NVIDIA Magpie TTS requires a GPU NIM / Riva server. Select Kokoro Local Neural (free offline on CPU) or OpenAI / Gemini / Groq Cloud Speech here."
+              message="NVIDIA Magpie TTS requires a GPU NIM / Riva server. Select NeuTTS Mini 1 or Kokoro (free offline on CPU), or OpenAI / Gemini / Groq Cloud Speech."
             />
+          )}
+
+          {/* NeuTTS Mini 1 setup, voice cloning & advanced CPU settings */}
+          {provider === "neutts" && (
+            <div className="space-y-3">
+              <div
+                data-testid="neutts-setup-card"
+                className="rounded-xl border border-line-subtle bg-bg-surface p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 font-body-strong text-ink-primary">
+                      {neuttsReady ? (
+                        <CheckCircle2 size={15} className="text-state-success shrink-0" />
+                      ) : (
+                        <Sparkles size={15} className="text-accent-text shrink-0" />
+                      )}
+                      <span>NeuTTS Mini 1 Offline Voice Pack</span>
+                    </div>
+                    <p className="font-caption1 text-ink-secondary">
+                      ~{neuttsStatus?.approxDownloadMb ?? NEUTTS_APPROX_DOWNLOAD_MB} MB one-time
+                      download · ~{neuttsStatus?.approxRamGb ?? NEUTTS_APPROX_RAM_GB} GB RAM ·
+                      streams on CPU with 20 built-in voices and local voice cloning. Telemetry is
+                      turned off.
+                    </p>
+                  </div>
+                  <span className="font-caption2 text-ink-muted shrink-0">
+                    {neuttsReady
+                      ? `${Math.max(1, Math.round((neuttsStatus?.downloadedBytes ?? 0) / (1024 * 1024)))} MB offline`
+                      : neuttsStatus?.state ?? "not-installed"}
+                  </span>
+                </div>
+
+                {!neuttsReady && (
+                  <p className="font-caption2 text-ink-muted">
+                    First-time download requires accepting the NeuTTS license on{" "}
+                    <span className="text-ink-secondary">huggingface.co/neuphonic/neutts-mini-1</span>{" "}
+                    using your signed-in Hugging Face account. No token is saved inside Eave.
+                  </p>
+                )}
+
+                {neuttsInstalling && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between font-caption2 text-ink-secondary">
+                      <span className="truncate">{neuttsProgress?.message || "Downloading…"}</span>
+                      <span className="tabular-nums shrink-0">{neuttsProgress?.progressPct ?? 0}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-bg-subtle">
+                      <div
+                        className="h-full bg-accent transition-all duration-200"
+                        style={{
+                          width: `${Math.max(4, Math.min(100, neuttsProgress?.progressPct ?? 4))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!neuttsReady && !neuttsInstalling && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={neuttsStatus?.runtimeAvailable === false}
+                      onClick={() => void handleInstallNeuTts()}
+                    >
+                      <Download size={13} strokeWidth={ICON_STROKE} />
+                      <span>
+                        {neuttsStatus?.state === "corrupted"
+                          ? "Reinstall NeuTTS (~128 MB)"
+                          : "Install NeuTTS (~128 MB)"}
+                      </span>
+                    </Button>
+                  )}
+                  {neuttsInstalling && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => window.eave?.tts?.neuttsCancelInstall?.()}
+                    >
+                      <span>Cancel download</span>
+                    </Button>
+                  )}
+                  {neuttsReady && !neuttsInstalling && (
+                    <>
+                      <Button variant="secondary" size="xs" onClick={() => void handleVerifyNeuTts()}>
+                        <Check size={12} strokeWidth={ICON_STROKE} />
+                        <span>Verify offline</span>
+                      </Button>
+                      <Button variant="ghost" size="xs" onClick={() => void handleDeleteNeuTts()}>
+                        <Trash2 size={12} strokeWidth={ICON_STROKE} />
+                        <span>Remove download</span>
+                      </Button>
+                    </>
+                  )}
+                </div>
+
+                <details className="pt-1 border-t border-line-subtle">
+                  <summary className="cursor-pointer font-caption2 font-medium text-ink-secondary hover:text-ink-primary select-none">
+                    Advanced
+                  </summary>
+                  <div className="mt-2.5 space-y-2.5">
+                    <LabeledRange
+                      label="CPU threads"
+                      valueText={`${ttsCfg.neuttsThreads ?? 2} threads`}
+                      value={ttsCfg.neuttsThreads ?? 2}
+                      min={1}
+                      max={4}
+                      step={1}
+                      hint="2 threads leaves headroom for Live Interview audio. 4 threads may be slower on dual-core CPUs."
+                      onChange={(v) => void savePatch({ tts: { neuttsThreads: Math.round(v) } })}
+                    />
+                  </div>
+                </details>
+              </div>
+
+              {/* Voice Cloning & Saved Profiles Card */}
+              <div
+                data-testid="neutts-cloning-card"
+                className="rounded-xl border border-line-subtle bg-bg-surface p-3.5 space-y-3"
+              >
+                <div className="space-y-0.5">
+                  <h4 className="font-body-strong text-ink-primary">
+                    Voice Cloning &amp; Saved Profiles
+                  </h4>
+                  <p className="font-caption2 text-ink-muted">
+                    Clone a voice locally with a clean 5–8 second sample. Only clone voices you have
+                    permission to use. Supported languages: 9 (Swahili is not currently supported).
+                  </p>
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="font-caption2 font-medium text-ink-secondary">Voice name</span>
+                    <Input
+                      aria-label="Cloned voice name"
+                      value={cloneName}
+                      onChange={(e) => setCloneName(e.target.value)}
+                      placeholder="e.g., My voice"
+                      maxLength={80}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="font-caption2 font-medium text-ink-secondary">Language</span>
+                    <Select
+                      aria-label="Cloned voice language"
+                      value={cloneLanguage}
+                      onChange={(e) => setCloneLanguage(e.target.value)}
+                      options={NEUTTS_SUPPORTED_LANGUAGES.map((l): [string, string] => [
+                        l.code,
+                        l.note ? `${l.label} (${l.note})` : l.label,
+                      ])}
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={recording ? "primary" : "secondary"}
+                    onClick={() => void startSampleRecording()}
+                  >
+                    {recording ? <Square size={11} className="fill-current" /> : <Play size={11} />}
+                    <span>
+                      {recording ? `Stop (${recordSeconds.toFixed(1)}s)` : "Record sample (5–8s)"}
+                    </span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={recording}
+                    onClick={() => void handlePickSampleWav()}
+                  >
+                    <span>Import .wav</span>
+                  </Button>
+                  {cloneWavFileName && (
+                    <span className="font-caption2 text-ink-secondary truncate max-w-[14rem]">
+                      {cloneWavFileName}
+                    </span>
+                  )}
+                </div>
+
+                {clonePreviewUrl && (
+                  <audio controls src={clonePreviewUrl} className="w-full h-8" />
+                )}
+
+                <label className="block space-y-1">
+                  <span className="font-caption2 font-medium text-ink-secondary">
+                    Exact transcript spoken in the sample
+                  </span>
+                  <textarea
+                    aria-label="Exact transcript"
+                    value={cloneTranscript}
+                    onChange={(e) => setCloneTranscript(e.target.value)}
+                    rows={2}
+                    maxLength={1000}
+                    className={`w-full rounded-lg border border-line-subtle bg-bg-app px-3 py-2 font-caption1 text-ink-primary placeholder:text-ink-muted ${FOCUS_RING}`}
+                  />
+                </label>
+
+                {cloneError && <Notice tone="error" compact message={cloneError} />}
+                {cloneWarnings.length > 0 && (
+                  <Notice
+                    tone="warning"
+                    compact
+                    title="Sample quality notes"
+                    message={cloneWarnings.join(" ")}
+                  />
+                )}
+
+                <div className="flex items-center justify-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    loading={cloneBusy}
+                    disabled={!neuttsReady || recording}
+                    onClick={() => void handleCloneVoice()}
+                  >
+                    <span>Create cloned voice</span>
+                  </Button>
+                </div>
+
+                {neuttsProfiles.length > 0 && (
+                  <div className="border-t border-line-subtle pt-2.5 space-y-1.5">
+                    <div className="font-caption2 font-semibold uppercase tracking-wide text-ink-muted">
+                      Saved cloned voices
+                    </div>
+                    <div className="divide-y divide-line-subtle rounded-lg border border-line-subtle bg-bg-app">
+                      {neuttsProfiles.map((p) => {
+                        const isSelected = activeVoiceId === p.id;
+                        const isEditing = editingProfileId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              {isEditing ? (
+                                <div className="flex items-center gap-1.5">
+                                  <Input
+                                    aria-label="Rename cloned voice"
+                                    value={editingProfileName}
+                                    onChange={(e) => setEditingProfileName(e.target.value)}
+                                    maxLength={80}
+                                    className="!py-1 !text-xs"
+                                  />
+                                  <Button
+                                    size="xs"
+                                    variant="primary"
+                                    onClick={() => void handleRenameProfile(p.id)}
+                                  >
+                                    Save
+                                  </Button>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    onClick={() => setEditingProfileId(null)}
+                                  >
+                                    Cancel
+                                  </Button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="truncate font-caption1 font-medium text-ink-primary">
+                                    {p.name}
+                                  </div>
+                                  <div className="font-caption2 text-ink-muted">
+                                    {p.language.toUpperCase()} · {p.durationSec.toFixed(1)}s sample
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                            {!isEditing && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <Button
+                                  size="xs"
+                                  variant={isSelected ? "primary" : "secondary"}
+                                  onClick={() =>
+                                    void savePatch({
+                                      tts: { voice: p.id, neuttsLanguage: p.language },
+                                    })
+                                  }
+                                >
+                                  <span>{isSelected ? "Active" : "Use"}</span>
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={!neuttsReady}
+                                  onClick={() =>
+                                    void ttsController.previewVoice("neutts", p.id, settings)
+                                  }
+                                >
+                                  <Play size={11} className="fill-current" />
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => {
+                                    setEditingProfileId(p.id);
+                                    setEditingProfileName(p.name);
+                                  }}
+                                >
+                                  <span>Rename</span>
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => void handleDeleteProfile(p)}
+                                >
+                                  <Trash2 size={12} strokeWidth={ICON_STROKE} />
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           )}
 
           {/* Kokoro local neural installation & management card */}
@@ -572,10 +1214,15 @@ export function VoiceSettingsPanel({
             <h3 className="font-subheading text-ink-primary">Choose reading voice</h3>
             <p className="font-caption1 text-ink-muted">
               {availableVoices.length > 0
-                ? `${availableVoices.length} available voice${availableVoices.length === 1 ? "" : "s"} for ${provider === "kokoro" ? "Kokoro" : provider === "system" ? "your OS" : cloudMeta?.label ?? provider}. Preview any voice before selecting.`
+                ? `${availableVoices.length} available voice${availableVoices.length === 1 ? "" : "s"} for ${provider === "neutts" ? "NeuTTS Mini 1" : provider === "kokoro" ? "Kokoro" : provider === "system" ? "your OS" : cloudMeta?.label ?? provider}. Preview any voice before selecting.`
                 : "No voices were reported for this engine."}
             </p>
           </div>
+          {provider === "neutts" && !neuttsReady && (
+            <span className="font-caption2 text-state-warning">
+              Install NeuTTS (~128 MB) above to audition voices
+            </span>
+          )}
           {provider === "kokoro" && !kokoroReady && (
             <span className="font-caption2 text-state-warning">
               Install Kokoro (~92 MB) above to audition voices
@@ -637,11 +1284,13 @@ export function VoiceSettingsPanel({
                       ttsPlayback.activeId === previewId && ttsPlayback.status === "loading";
                     const canPreview =
                       ttsCfg.enabled &&
-                      (provider === "kokoro"
-                        ? kokoroReady
-                        : isCloudTtsProvider(provider)
-                          ? cloudKeyConfigured
-                          : Boolean(ttsStatus?.systemBackendAvailable));
+                      (provider === "neutts"
+                        ? neuttsReady
+                        : provider === "kokoro"
+                          ? kokoroReady
+                          : isCloudTtsProvider(provider)
+                            ? cloudKeyConfigured
+                            : Boolean(ttsStatus?.systemBackendAvailable));
 
                     return (
                       <div

@@ -63,9 +63,17 @@ import type {
   KokoroInstallProgress,
   KokoroOperationResult,
   KokoroStatus,
+  NeuTtsCloneRequest,
+  NeuTtsCloneResult,
+  NeuTtsInstallProgress,
+  NeuTtsOperationResult,
+  NeuTtsStatus,
+  NeuTtsStreamChunk,
+  NeuTtsVoiceProfile,
   TtsCloudSynthesizeRequest,
   TtsCloudSynthesizeResult,
   TtsLocalNeuralSynthesizeRequest,
+  TtsNeuTtsSynthesizeRequest,
   TtsSpeakChunkRequest,
   TtsSpeakChunkResult,
   TtsStatus,
@@ -185,6 +193,35 @@ export interface EaveApi {
     synthesizeKokoro: (req: TtsLocalNeuralSynthesizeRequest) => Promise<TtsCloudSynthesizeResult>;
     cancelKokoro: (requestId?: string) => void;
     onKokoroProgress: (cb: (progress: KokoroInstallProgress) => void) => () => void;
+    neuttsGetStatus: () => Promise<NeuTtsStatus>;
+    neuttsInstall: () => Promise<NeuTtsOperationResult>;
+    neuttsCancelInstall: () => void;
+    neuttsVerify: () => Promise<NeuTtsOperationResult>;
+    neuttsDeleteModel: () => Promise<NeuTtsOperationResult>;
+    synthesizeNeuTts: (req: TtsNeuTtsSynthesizeRequest) => Promise<{
+      ok: boolean;
+      started?: boolean;
+      cancelled?: boolean;
+      error?: string;
+      code?: string;
+    }>;
+    cancelNeuTts: (requestId?: string) => void;
+    onNeuTtsProgress: (cb: (progress: NeuTtsInstallProgress) => void) => () => void;
+    onNeuTtsAudioChunk: (cb: (chunk: NeuTtsStreamChunk) => void) => () => void;
+    neuttsListProfiles: () => Promise<NeuTtsVoiceProfile[]>;
+    neuttsCloneVoice: (req: NeuTtsCloneRequest) => Promise<NeuTtsCloneResult>;
+    neuttsRenameProfile: (id: string, name: string) => Promise<{
+      ok: boolean;
+      profile?: NeuTtsVoiceProfile;
+      profiles?: NeuTtsVoiceProfile[];
+      error?: string;
+    }>;
+    neuttsDeleteProfile: (id: string) => Promise<{
+      ok: boolean;
+      profiles?: NeuTtsVoiceProfile[];
+      error?: string;
+    }>;
+    neuttsPickAudioSample: () => Promise<{ cancelled: boolean; filePath?: string; fileName?: string }>;
   };
   llm: {
     start: (req: LlmRequest) => void;

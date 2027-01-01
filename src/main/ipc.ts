@@ -51,8 +51,12 @@ import {
   validateStoredOriginalId,
   validateSttRequest,
   validateLocalWhisperTranscribeRequest,
+  validateNeuTtsCloneRequest,
+  validateNeuTtsProfileId,
+  validateNeuTtsProfileRename,
   validateTtsCloudSynthesizeRequest,
   validateTtsKokoroSynthesizeRequest,
+  validateTtsNeuTtsSynthesizeRequest,
   validateTtsSpeakChunkRequest,
   validateUnsavedCvDraftPayload,
   validateWhisperModelId,
@@ -146,6 +150,10 @@ import { localWhisperManager, registerWhisperUserDataDirResolver } from "./stt/l
 import { LinuxSystemAudioManager } from "./audio/linuxSystemAudio";
 import { mainTtsService } from "./tts";
 import { localKokoroManager, registerKokoroUserDataDirResolver } from "./tts/localKokoroManager";
+import {
+  localNeuTtsManager,
+  registerNeuTtsUserDataDirResolver,
+} from "./tts/localNeuTtsManager";
 import { eyeContactManager } from "./video/eyeContactManager";
 import type { EyeContactMode, EyeContactParamsPatch, EyeContactPreset } from "@shared/eyeContact";
 import { getPlatformInfo } from "./platform";
@@ -387,6 +395,7 @@ export function registerIpc(): void {
   registerConversationUserDataDirResolver(() => app.getPath("userData"));
   registerWhisperUserDataDirResolver(() => app.getPath("userData"));
   registerKokoroUserDataDirResolver(() => app.getPath("userData"));
+  registerNeuTtsUserDataDirResolver(() => app.getPath("userData"));
   // ---- settings ----
   ipcMain.handle(IPC.settingsGet, (e) => {
     assertTrustedSender(e, ["control", "overlay"]);
@@ -439,6 +448,9 @@ export function registerIpc(): void {
     }
     if (sanitized.endpoints?.nvidiaBaseUrl !== undefined) {
       resetProviderHealthOnCredentialChange("nvidia", getSettings());
+    }
+    if (sanitized.tts?.neuttsThreads !== undefined) {
+      void localNeuTtsManager.setThreads(sanitized.tts.neuttsThreads);
     }
     return isOverlay ? getOverlayRendererSettings() : saved;
   });
@@ -790,6 +802,123 @@ export function registerIpc(): void {
     if (!isTrustedSender(e, ["control"])) return;
     const id = typeof requestId === "string" ? requestId.trim() : undefined;
     localKokoroManager.cancelSynthesize(id || undefined);
+  });
+
+  // ---- NeuTTS Mini 1 local streaming & voice cloning (control window only) ----
+  ipcMain.handle(IPC.ttsNeuTtsGetStatus, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localNeuTtsManager.getStatus();
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsInstall, async (e) => {
+    assertTrustedSender(e, ["control"]);
+    const sender = e.sender;
+    return localNeuTtsManager.install((progress) => {
+      if (!sender.isDestroyed()) {
+        safeSendToWebContents(sender, IPC.ttsNeuTtsProgress, progress);
+      }
+    });
+  });
+
+  ipcMain.on(IPC.ttsNeuTtsCancelInstall, (e) => {
+    if (!isTrustedSender(e, ["control"])) return;
+    localNeuTtsManager.cancelInstall();
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsVerify, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localNeuTtsManager.verify();
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsDeleteModel, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localNeuTtsManager.deleteModel();
+  });
+
+  ipcMain.handle(IPC.ttsSynthesizeNeuTts, async (e, rawReq: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateTtsNeuTtsSynthesizeRequest(rawReq);
+    if (!valid) {
+      return { ok: false, code: "INVALID_PARAMS", error: "Invalid NeuTTS synthesis request." };
+    }
+    const sender = e.sender;
+    const controller = new AbortController();
+    const onDestroyed = (): void => controller.abort();
+    sender.once("destroyed", onDestroyed);
+    try {
+      return await localNeuTtsManager.synthesizeStream(
+        valid,
+        (chunk) => {
+          if (!sender.isDestroyed()) {
+            safeSendToWebContents(sender, IPC.ttsNeuTtsAudioChunk, chunk);
+          }
+          if (chunk.event === "audio_done" && !sender.isDestroyed()) {
+            sender.removeListener("destroyed", onDestroyed);
+          }
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      if (!sender.isDestroyed()) sender.removeListener("destroyed", onDestroyed);
+      return { ok: false, error: sanitizeErrorText(err) || "NeuTTS synthesis failed." };
+    }
+  });
+
+  ipcMain.on(IPC.ttsCancelNeuTts, (e, requestId?: unknown) => {
+    if (!isTrustedSender(e, ["control"])) return;
+    const id = typeof requestId === "string" ? requestId.trim() : undefined;
+    localNeuTtsManager.cancelSynthesize(id || undefined);
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsListProfiles, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localNeuTtsManager.listProfiles();
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsCloneVoice, (e, rawReq: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateNeuTtsCloneRequest(rawReq);
+    if (!valid) {
+      return {
+        ok: false,
+        code: "INVALID_PARAMS",
+        error: "Invalid voice cloning request. Provide a name, exact transcript, and a WAV sample (under 20 MB).",
+      };
+    }
+    return localNeuTtsManager.cloneVoice(valid);
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsRenameProfile, (e, rawId: unknown, rawName: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateNeuTtsProfileRename(rawId, rawName);
+    if (!valid) {
+      return { ok: false, error: "Invalid voice profile ID or name." };
+    }
+    return localNeuTtsManager.renameProfile(valid.id, valid.name);
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsDeleteProfile, (e, rawId: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const id = validateNeuTtsProfileId(rawId);
+    if (!id) {
+      return { ok: false, error: "Invalid voice profile ID." };
+    }
+    return localNeuTtsManager.deleteProfile(id);
+  });
+
+  ipcMain.handle(IPC.ttsNeuTtsPickAudioSample, async (e) => {
+    assertTrustedSender(e, ["control"]);
+    const parent = BrowserWindow.fromWebContents(e.sender) ?? getControlWindow() ?? undefined;
+    const res = await dialog.showOpenDialog(parent as BrowserWindow, {
+      title: "Select a voice sample (WAV, 5–8 seconds recommended)",
+      properties: ["openFile"],
+      filters: [{ name: "WAV Audio", extensions: ["wav"] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { cancelled: true };
+    }
+    const filePath = res.filePaths[0];
+    return { cancelled: false, filePath, fileName: basename(filePath) };
   });
 
   // ---- LLM connection test, model discovery & diagnostics ----
@@ -2104,6 +2233,7 @@ export function registerIpc(): void {
     await eyeContactManager.eraseLocalData();
     localWhisperManager.eraseAllModels();
     localKokoroManager.eraseAllModels();
+    await localNeuTtsManager.eraseAllModels();
     mainTtsService.abortAll();
     cancelOverlayBoundsPersistence();
     resetCareerProfile();

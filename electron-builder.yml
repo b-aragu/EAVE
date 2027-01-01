@@ -25,6 +25,13 @@ extraResources:
       - "!**/__pycache__/**"
       - "!**/*.pyc"
       - "!models/backups/**"
+  - from: engine/neutts
+    to: neutts
+    filter:
+      - "**/*"
+      - "!.venv/**"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
 mac:
   category: public.app-category.productivity
   icon: build/icon.icns

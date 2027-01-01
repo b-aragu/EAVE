@@ -13,8 +13,12 @@ import type {
 } from "@shared/whisperModels";
 import type {
   KokoroInstallProgress,
+  NeuTtsCloneRequest,
+  NeuTtsInstallProgress,
+  NeuTtsStreamChunk,
   TtsCloudSynthesizeRequest,
   TtsLocalNeuralSynthesizeRequest,
+  TtsNeuTtsSynthesizeRequest,
   TtsSpeakChunkRequest,
 } from "@shared/tts";
 import type {
@@ -92,6 +96,23 @@ const api: EaveApi = {
       ipcRenderer.invoke(IPC.ttsSynthesizeKokoro, req),
     cancelKokoro: (requestId?: string) => ipcRenderer.send(IPC.ttsCancelKokoro, requestId),
     onKokoroProgress: (cb) => subscribe<KokoroInstallProgress>(IPC.ttsKokoroProgress, cb),
+    neuttsGetStatus: () => ipcRenderer.invoke(IPC.ttsNeuTtsGetStatus),
+    neuttsInstall: () => ipcRenderer.invoke(IPC.ttsNeuTtsInstall),
+    neuttsCancelInstall: () => ipcRenderer.send(IPC.ttsNeuTtsCancelInstall),
+    neuttsVerify: () => ipcRenderer.invoke(IPC.ttsNeuTtsVerify),
+    neuttsDeleteModel: () => ipcRenderer.invoke(IPC.ttsNeuTtsDeleteModel),
+    synthesizeNeuTts: (req: TtsNeuTtsSynthesizeRequest) =>
+      ipcRenderer.invoke(IPC.ttsSynthesizeNeuTts, req),
+    cancelNeuTts: (requestId?: string) => ipcRenderer.send(IPC.ttsCancelNeuTts, requestId),
+    onNeuTtsProgress: (cb) => subscribe<NeuTtsInstallProgress>(IPC.ttsNeuTtsProgress, cb),
+    onNeuTtsAudioChunk: (cb) => subscribe<NeuTtsStreamChunk>(IPC.ttsNeuTtsAudioChunk, cb),
+    neuttsListProfiles: () => ipcRenderer.invoke(IPC.ttsNeuTtsListProfiles),
+    neuttsCloneVoice: (req: NeuTtsCloneRequest) =>
+      ipcRenderer.invoke(IPC.ttsNeuTtsCloneVoice, req),
+    neuttsRenameProfile: (id: string, name: string) =>
+      ipcRenderer.invoke(IPC.ttsNeuTtsRenameProfile, id, name),
+    neuttsDeleteProfile: (id: string) => ipcRenderer.invoke(IPC.ttsNeuTtsDeleteProfile, id),
+    neuttsPickAudioSample: () => ipcRenderer.invoke(IPC.ttsNeuTtsPickAudioSample),
   },
   llm: {
     start: (req: LlmRequest) => ipcRenderer.send(IPC.llmStart, req),

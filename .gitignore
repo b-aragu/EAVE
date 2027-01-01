@@ -11,8 +11,9 @@ release/
 /models/
 .cache/
 
-# Embedded Eye Contact Python virtualenv and bytecode
+# Embedded Python virtualenvs and bytecode
 engine/eye-contact/.venv/
+engine/neutts/.venv/
 **/__pycache__/
 *.py[cod]
 

@@ -74,7 +74,7 @@ export const IPC = {
   eyeContactPreviewFrame: "eye-contact:preview-frame",
   eyeContactTrainingProgress: "eye-contact:training-progress",
 
-  // tts (local neural Kokoro, system, & optional cloud speech synthesis)
+  // tts (local neural NeuTTS Mini 1, Kokoro, system, & optional cloud speech synthesis)
   ttsGetStatus: "tts:get-status",
   ttsSpeakChunk: "tts:speak-chunk",
   ttsStopSystem: "tts:stop-system",
@@ -88,6 +88,20 @@ export const IPC = {
   ttsKokoroProgress: "tts:kokoro-progress",
   ttsSynthesizeKokoro: "tts:synthesize-kokoro",
   ttsCancelKokoro: "tts:cancel-kokoro",
+  ttsNeuTtsGetStatus: "tts:neutts-get-status",
+  ttsNeuTtsInstall: "tts:neutts-install",
+  ttsNeuTtsCancelInstall: "tts:neutts-cancel-install",
+  ttsNeuTtsVerify: "tts:neutts-verify",
+  ttsNeuTtsDeleteModel: "tts:neutts-delete-model",
+  ttsNeuTtsProgress: "tts:neutts-progress",
+  ttsSynthesizeNeuTts: "tts:synthesize-neutts",
+  ttsCancelNeuTts: "tts:cancel-neutts",
+  ttsNeuTtsAudioChunk: "tts:neutts-audio-chunk",
+  ttsNeuTtsListProfiles: "tts:neutts-list-profiles",
+  ttsNeuTtsCloneVoice: "tts:neutts-clone-voice",
+  ttsNeuTtsRenameProfile: "tts:neutts-rename-profile",
+  ttsNeuTtsDeleteProfile: "tts:neutts-delete-profile",
+  ttsNeuTtsPickAudioSample: "tts:neutts-pick-audio-sample",
 
   // overlay / window control
   overlayToggle: "overlay:toggle",

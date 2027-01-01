@@ -14,6 +14,7 @@ import {
 } from "../src/main/stt/coordinator";
 import { MainTtsService, parseSpdSayVoicesOutput } from "../src/main/tts";
 import { LocalKokoroManager } from "../src/main/tts/localKokoroManager";
+import { LocalNeuTtsManager } from "../src/main/tts/localNeuTtsManager";
 import { TtsController } from "../src/renderer/src/lib/ttsController";
 import {
   DictationSilenceDetector,
@@ -27,18 +28,29 @@ import {
   DEFAULT_TTS_SETTINGS,
   KOKORO_MODEL_ID,
   KOKORO_TTS_VOICES,
+  NEUTTS_BUILTIN_VOICES,
+  NEUTTS_MODEL_ID,
+  NEUTTS_SUPPORTED_LANGUAGES,
   encodeFloat32MonoAsWav,
+  getDefaultModelForProvider,
+  getDefaultVoiceForProvider,
+  getVoicesForProvider,
   prepareTextForSpeech,
   resolveVoiceWithFallback,
   splitSpeechChunks,
   wrapPcm16MonoAsWav,
+  type NeuTtsStreamChunk,
 } from "../src/shared/tts";
 import {
   sanitizeSettingsPatch,
   validateLocalWhisperTranscribeRequest,
+  validateNeuTtsCloneRequest,
+  validateNeuTtsProfileId,
+  validateNeuTtsProfileRename,
   validateSttRequest,
   validateTtsCloudSynthesizeRequest,
   validateTtsKokoroSynthesizeRequest,
+  validateTtsNeuTtsSynthesizeRequest,
   validateTtsSpeakChunkRequest,
   validateWhisperModelId,
 } from "../src/shared/ipcValidation";
@@ -1241,4 +1253,265 @@ test("DictationSilenceDetector: adaptive noise floor, mid-sentence thinking paus
   detector.reset(now + 100);
   assert.equal(detector.getState(), "listening");
   assert.equal(detector.getSpeechMs(), 0);
+});
+
+test("NeuTTS catalog, defaults, language list (no Swahili), and IPC validators", () => {
+  assert.equal(NEUTTS_MODEL_ID, "neuphonic/neutts-mini-1");
+  assert.equal(getDefaultVoiceForProvider("neutts"), "nora");
+  assert.equal(getDefaultModelForProvider("neutts"), NEUTTS_MODEL_ID);
+  assert.equal(NEUTTS_BUILTIN_VOICES.length, 20);
+  assert.equal(NEUTTS_BUILTIN_VOICES[0].id, "nora");
+  assert.equal(NEUTTS_BUILTIN_VOICES[1].id, "arthur");
+  assert.equal(
+    NEUTTS_SUPPORTED_LANGUAGES.some((l) => l.code.toLowerCase().startsWith("sw")),
+    false,
+    "NeuTTS Mini 1 must not advertise Swahili support",
+  );
+
+  const cloned = {
+    id: "cloned-me-1",
+    name: "My Voice",
+    language: "en",
+    transcript: "Hello world.",
+    mtvFile: "cloned-me-1.mtv",
+    createdAt: 1,
+    durationSec: 5.2,
+    warnings: [],
+    byteSize: 1000,
+  };
+  const merged = getVoicesForProvider("neutts", [], [cloned]);
+  assert.equal(merged[0].id, "cloned-me-1");
+  assert.equal(merged[0].languageLabel, "Cloned Voices");
+  assert.equal(merged.length, 21);
+
+  const patched = sanitizeSettingsPatch({
+    tts: { provider: "neutts", neuttsThreads: 99, neuttsLanguage: "en-GB" },
+  });
+  assert.equal(patched.tts?.provider, "neutts");
+  assert.equal(patched.tts?.neuttsThreads, 4);
+  assert.equal(patched.tts?.neuttsLanguage, "en-GB");
+
+  const validSynth = validateTtsNeuTtsSynthesizeRequest({
+    requestId: "req-1",
+    text: "Hello from NeuTTS",
+    voice: "nora",
+    language: "en-GB",
+    rate: 1.2,
+  });
+  assert.ok(validSynth);
+  assert.equal(validSynth?.language, "en");
+  assert.equal(validSynth?.rate, 1.2);
+  assert.equal(validateTtsNeuTtsSynthesizeRequest({ requestId: "", text: "Hi" }), null);
+
+  assert.equal(validateNeuTtsProfileId("../escape"), null);
+  assert.equal(validateNeuTtsProfileId("cloned-ok_1"), "cloned-ok_1");
+  assert.equal(validateNeuTtsProfileRename("../bad", "Name"), null);
+  assert.deepEqual(validateNeuTtsProfileRename("cloned-ok_1", "  Renamed  "), {
+    id: "cloned-ok_1",
+    name: "Renamed",
+  });
+
+  assert.equal(validateNeuTtsCloneRequest({ name: "X", transcript: "Y" }), null);
+  assert.ok(
+    validateNeuTtsCloneRequest({
+      name: "My voice",
+      transcript: "Exact words",
+      language: "en",
+      wavBytes: new Uint8Array(100),
+    }),
+  );
+  assert.equal(
+    validateNeuTtsCloneRequest({
+      name: "Too small",
+      transcript: "Hi",
+      wavBytes: new Uint8Array(10),
+    }),
+    null,
+  );
+});
+
+test("LocalNeuTtsManager status states, safe profile loading, and MainTtsService Swahili warning", () => {
+  const root = mkdtempSync(join(tmpdir(), "eave-neutts-mgr-"));
+  try {
+    const engineDir = join(root, "engine");
+    const modelsDir = join(root, "models");
+    const voicesDir = join(modelsDir, "voices");
+    mkdirSync(engineDir, { recursive: true });
+    mkdirSync(modelsDir, { recursive: true });
+    mkdirSync(voicesDir, { recursive: true });
+    writeFileSync(join(engineDir, "service.py"), "# stub\n");
+    const pyPath = join(engineDir, "python");
+
+    const mgr = new LocalNeuTtsManager({
+      getEngineDir: () => engineDir,
+      getModelsDir: () => modelsDir,
+      getVoicesDir: () => voicesDir,
+      getPythonPath: () => pyPath,
+    });
+
+    // Missing python executable -> runtime-missing
+    assert.equal(mgr.getStatus().state, "runtime-missing");
+
+    // Present runtime, no models -> not-installed
+    writeFileSync(pyPath, "");
+    assert.equal(mgr.getStatus().state, "not-installed");
+    assert.equal(mgr.getStatus().telemetryDisabled, true);
+
+    // Partial model file -> corrupted
+    writeFileSync(join(modelsDir, "neutts-backbone-q8_0.gguf"), Buffer.alloc(2048));
+    assert.equal(mgr.getStatus().state, "corrupted");
+
+    // Complete model files + manifest -> ready
+    writeFileSync(join(modelsDir, "neutts-decoder-q8_0.gguf"), Buffer.alloc(2048));
+    writeFileSync(join(modelsDir, "neutts-voice-encoder-q8_0.gguf"), Buffer.alloc(2048));
+    writeFileSync(
+      join(modelsDir, "manifest.json"),
+      JSON.stringify({ modelId: NEUTTS_MODEL_ID, verifiedAt: Date.now() }),
+    );
+    assert.equal(mgr.getStatus().state, "ready");
+
+    // Profile list ignores path-traversal entries and missing .mtv files
+    writeFileSync(join(voicesDir, "cloned-safe.mtv"), Buffer.alloc(512));
+    writeFileSync(
+      join(voicesDir, "profiles.json"),
+      JSON.stringify([
+        {
+          id: "cloned-safe",
+          name: "Safe Voice",
+          language: "en",
+          transcript: "Hello",
+          mtvFile: "cloned-safe.mtv",
+          createdAt: 1,
+          durationSec: 5.0,
+          warnings: [],
+        },
+        {
+          id: "../evil",
+          name: "Evil",
+          language: "en",
+          transcript: "Bad",
+          mtvFile: "../evil.mtv",
+          createdAt: 1,
+          durationSec: 5.0,
+          warnings: [],
+        },
+        {
+          id: "cloned-escape",
+          name: "Escape",
+          language: "en",
+          transcript: "Bad",
+          mtvFile: "../../etc/passwd",
+          createdAt: 1,
+          durationSec: 5.0,
+          warnings: [],
+        },
+      ]),
+    );
+    const profiles = mgr.listProfilesSync();
+    assert.equal(profiles.length, 1);
+    assert.equal(profiles[0].id, "cloned-safe");
+
+    const svc = new MainTtsService({
+      platform: "linux",
+      findExecutableFn: () => null,
+      getNeuTtsStatusFn: () => mgr.getStatus(),
+      getNeuTtsProfilesFn: () => profiles,
+    });
+    const st = svc.getStatus(
+      makeSettings({
+        tts: { ...DEFAULT_TTS_SETTINGS, provider: "neutts", voice: "cloned-safe", neuttsLanguage: "sw" },
+      }),
+      null,
+    );
+    assert.equal(st.ready, true);
+    assert.equal(st.resolvedVoiceId, "cloned-safe");
+    assert.match(st.voiceFallbackNotice ?? "", /Swahili/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("TtsController streams NeuTTS chunks via WAV fallback, keeps echo-feedback active, and cancels cleanly", async () => {
+  let chunkHandler: ((chunk: NeuTtsStreamChunk) => void) | null = null;
+  const cancelledIds: string[] = [];
+  let playedCount = 0;
+  let lastPlaybackRate = 0;
+  let activeDuringChunk = false;
+
+  const ctrl = new TtsController({
+    bridge: {
+      speakChunk: async () => ({ ok: true }),
+      stopSystem: () => undefined,
+      synthesizeCloud: async () => ({ ok: false }),
+      cancelCloud: () => undefined,
+      getStatus: async () => ({ systemBackendAvailable: true }),
+      onNeuTtsAudioChunk: (cb) => {
+        chunkHandler = cb;
+        return () => {
+          chunkHandler = null;
+        };
+      },
+      synthesizeNeuTts: async (req) => {
+        activeDuringChunk = ctrl.getFeedbackState().active;
+        const pcm = new Uint8Array(4800);
+        setTimeout(() => {
+          chunkHandler?.({
+            event: "audio_chunk",
+            requestId: req.requestId,
+            seq: 0,
+            sampleRate: 24000,
+            samples: 2400,
+            pcm16B64: Buffer.from(pcm).toString("base64"),
+          });
+          chunkHandler?.({
+            event: "audio_done",
+            requestId: req.requestId,
+            ok: true,
+            chunks: 1,
+          });
+        }, 5);
+        return { ok: true, started: true };
+      },
+      cancelNeuTts: (id) => {
+        if (id) cancelledIds.push(id);
+      },
+    },
+    createAudio: () => {
+      const fake = {
+        volume: 1,
+        playbackRate: 1,
+        paused: false,
+        src: "",
+        onended: null as null | (() => void),
+        onerror: null as null | (() => void),
+        play: async () => {
+          playedCount += 1;
+          lastPlaybackRate = fake.playbackRate;
+          setTimeout(() => fake.onended?.(), 5);
+        },
+        pause: () => {
+          fake.paused = true;
+        },
+      };
+      return fake as unknown as HTMLAudioElement;
+    },
+  });
+
+  const rendererSettings = {
+    tts: { ...DEFAULT_TTS_SETTINGS, provider: "neutts", voice: "nora", rate: 1.25 },
+  } as RendererSettings;
+
+  await ctrl.play("msg-1", "Hello streaming world.", rendererSettings);
+  assert.equal(activeDuringChunk, true, "Echo suppression feedback state must stay active while streaming");
+  assert.equal(playedCount, 1);
+  assert.equal(lastPlaybackRate, 1.25);
+  assert.equal(ctrl.getSnapshot().status, "idle");
+
+  // Trigger a second play and cancel immediately -> cancelNeuTts invoked
+  const pendingPlay = ctrl.play("msg-2", "Second message to interrupt.", rendererSettings);
+  await new Promise((r) => setTimeout(r, 1));
+  ctrl.stop();
+  await pendingPlay;
+  assert.ok(cancelledIds.length >= 1, "stop() must cancel active NeuTTS stream");
+  assert.equal(ctrl.getSnapshot().status, "idle");
 });

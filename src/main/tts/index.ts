@@ -11,6 +11,8 @@ import {
   wrapPcm16MonoAsWav,
   type CloudTtsProviderId,
   type KokoroStatus,
+  type NeuTtsStatus,
+  type NeuTtsVoiceProfile,
   type TtsCloudSynthesizeRequest,
   type TtsCloudSynthesizeResult,
   type TtsProviderId,
@@ -21,6 +23,7 @@ import {
 } from "../../shared/tts";
 import type { Settings } from "../../shared/types";
 import { localKokoroManager } from "./localKokoroManager";
+import { localNeuTtsManager } from "./localNeuTtsManager";
 
 const OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech";
 const GROQ_TTS_URL = "https://api.groq.com/openai/v1/audio/speech";
@@ -48,6 +51,8 @@ export interface TtsEngineDeps {
   listVoicesFn?: (backend: SystemTtsBackend) => TtsVoiceInfo[];
   detectQualityHintFn?: (backend: SystemTtsBackend) => "robotic" | "standard";
   getKokoroStatusFn?: () => KokoroStatus;
+  getNeuTtsStatusFn?: () => NeuTtsStatus;
+  getNeuTtsProfilesFn?: () => NeuTtsVoiceProfile[];
   geminiSynthesizeFn?: GeminiTtsSynthesizeFn;
   spawnFn?: typeof spawn;
   fetchFn?: typeof fetch;
@@ -395,6 +400,8 @@ export class MainTtsService {
   private readonly listVoicesFn?: (backend: SystemTtsBackend) => TtsVoiceInfo[];
   private readonly detectQualityHintFn?: (backend: SystemTtsBackend) => "robotic" | "standard";
   private readonly getKokoroStatusFn: () => KokoroStatus;
+  private readonly getNeuTtsStatusFn: () => NeuTtsStatus;
+  private readonly getNeuTtsProfilesFn: () => NeuTtsVoiceProfile[];
   private readonly customGeminiSynthesizeFn?: GeminiTtsSynthesizeFn;
   private readonly spawnFn: typeof spawn;
   private readonly fetchFn: typeof fetch;
@@ -414,6 +421,9 @@ export class MainTtsService {
     this.listVoicesFn = deps?.listVoicesFn;
     this.detectQualityHintFn = deps?.detectQualityHintFn;
     this.getKokoroStatusFn = deps?.getKokoroStatusFn ?? (() => localKokoroManager.getStatus());
+    this.getNeuTtsStatusFn = deps?.getNeuTtsStatusFn ?? (() => localNeuTtsManager.getStatus());
+    this.getNeuTtsProfilesFn =
+      deps?.getNeuTtsProfilesFn ?? (() => localNeuTtsManager.listProfilesSync());
     this.customGeminiSynthesizeFn = deps?.geminiSynthesizeFn;
     this.spawnFn = deps?.spawnFn ?? spawn;
     this.fetchFn = deps?.fetchFn ?? fetch;
@@ -532,12 +542,43 @@ export class MainTtsService {
     const consent = evaluateCloudTtsExternalConsent(settings, career);
     const systemVoices = backend.kind === "none" ? [] : this.getVoices();
     const kokoroStatus = this.getKokoroStatusFn();
-    const availableVoices = getVoicesForProvider(provider, systemVoices);
+    const neuttsStatus = this.getNeuTtsStatusFn();
+    const neuttsProfiles = this.getNeuTtsProfilesFn();
+    const availableVoices = getVoicesForProvider(provider, systemVoices, neuttsProfiles);
     const voiceResolution = resolveVoiceWithFallback(
       provider,
       settings.tts?.voice ?? "",
       availableVoices,
     );
+
+    if (provider === "neutts") {
+      const ready = neuttsStatus.state === "ready";
+      const reqLang = (settings.tts?.neuttsLanguage ?? "en").trim().toLowerCase();
+      const unsupportedLang =
+        reqLang === "sw" || reqLang.startsWith("sw-")
+          ? "Swahili is not supported by NeuTTS Mini 1. Choose English or one of the 9 supported languages."
+          : undefined;
+      return {
+        provider,
+        systemBackendAvailable: backend.kind !== "none",
+        systemBackendLabel: backend.label,
+        systemQualityHint,
+        systemVoices,
+        kokoroStatus,
+        neuttsStatus,
+        neuttsProfiles,
+        cloudKeyConfigured: cloudKeysConfigured.openai,
+        cloudKeysConfigured,
+        externalConsentAllowed: true,
+        availableVoices,
+        resolvedVoiceId: voiceResolution.voiceId,
+        ...(voiceResolution.usedFallback || unsupportedLang
+          ? { voiceFallbackNotice: unsupportedLang || voiceResolution.fallbackReason }
+          : {}),
+        ready,
+        detail: neuttsStatus.detail,
+      };
+    }
 
     if (provider === "kokoro") {
       const ready = kokoroStatus.state === "ready";
@@ -548,6 +589,8 @@ export class MainTtsService {
         systemQualityHint,
         systemVoices,
         kokoroStatus,
+        neuttsStatus,
+        neuttsProfiles,
         cloudKeyConfigured: cloudKeysConfigured.openai,
         cloudKeysConfigured,
         externalConsentAllowed: true,
@@ -582,6 +625,8 @@ export class MainTtsService {
         systemQualityHint,
         systemVoices,
         kokoroStatus,
+        neuttsStatus,
+        neuttsProfiles,
         cloudKeyConfigured: cloudKeysConfigured.openai,
         cloudKeysConfigured,
         externalConsentAllowed: consent.action === "allow",
@@ -605,6 +650,8 @@ export class MainTtsService {
       systemQualityHint,
       systemVoices,
       kokoroStatus,
+      neuttsStatus,
+      neuttsProfiles,
       cloudKeyConfigured: cloudKeysConfigured.openai,
       cloudKeysConfigured,
       externalConsentAllowed: consent.action === "allow",
@@ -1047,6 +1094,7 @@ export class MainTtsService {
     this.stopSystemSpeech();
     this.cancelCloud();
     localKokoroManager.shutdown();
+    localNeuTtsManager.cancelSynthesize();
   }
 }
 

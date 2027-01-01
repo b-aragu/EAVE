@@ -13,6 +13,11 @@ import {
   registerEyeContactSettingsHooks,
   registerEyeContactUserDataDirResolver,
 } from "./video/eyeContactManager";
+import {
+  localNeuTtsManager,
+  registerNeuTtsEnvResolvers,
+  registerNeuTtsUserDataDirResolver,
+} from "./tts/localNeuTtsManager";
 import { getSettings, saveSettings } from "./settings";
 import { DEFAULT_EYE_CONTACT_SETTINGS } from "@shared/eyeContact";
 import { recoverActiveSessionsInStore } from "./careerStore";
@@ -222,6 +227,11 @@ function bootstrap(): void {
     isPackaged: () => app.isPackaged,
     resourcesPath: () => process.resourcesPath,
   });
+  registerNeuTtsUserDataDirResolver(() => app.getPath("userData"));
+  registerNeuTtsEnvResolvers({
+    isPackaged: () => app.isPackaged,
+    resourcesPath: () => process.resourcesPath,
+  });
   registerEyeContactSettingsHooks({
     getSettings: () => getSettings().eyeContact ?? DEFAULT_EYE_CONTACT_SETTINGS,
     saveSettings: (patch) => {
@@ -279,14 +289,17 @@ if (!gotLock) {
     if (process.platform !== "darwin") app.quit();
   });
 
-  let eyeContactQuitHandled = false;
+  let asyncQuitHandled = false;
 
   app.on("before-quit", (event) => {
     markAppQuitting();
-    if (!eyeContactQuitHandled && eyeContactManager.isRunning()) {
+    if (!asyncQuitHandled && (eyeContactManager.isRunning() || localNeuTtsManager.isRunning())) {
       event.preventDefault();
-      eyeContactQuitHandled = true;
-      void eyeContactManager.shutdown().finally(() => {
+      asyncQuitHandled = true;
+      void Promise.allSettled([
+        eyeContactManager.shutdown(),
+        localNeuTtsManager.shutdown(),
+      ]).finally(() => {
         app.quit();
       });
     }
@@ -301,6 +314,7 @@ if (!gotLock) {
     flushOverlayBoundsPersistence();
     abortAllActiveLlmStreams();
     eyeContactManager.forceKillSync();
+    localNeuTtsManager.forceKillSync();
     powerMonitor.removeListener("resume", onPowerResumeOrUnlock);
     powerMonitor.removeListener("unlock-screen", onPowerResumeOrUnlock);
     globalShortcut.unregisterAll();

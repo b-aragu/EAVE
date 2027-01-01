@@ -71,8 +71,10 @@ import {
 } from "./whisperModels";
 import type {
   CloudTtsProviderId,
+  NeuTtsCloneRequest,
   TtsCloudSynthesizeRequest,
   TtsLocalNeuralSynthesizeRequest,
+  TtsNeuTtsSynthesizeRequest,
   TtsSpeakChunkRequest,
 } from "./tts";
 
@@ -517,6 +519,7 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       if (enabled !== undefined) next.enabled = enabled;
       if (
         out.tts.provider === "system" ||
+        out.tts.provider === "neutts" ||
         out.tts.provider === "kokoro" ||
         out.tts.provider === "openai" ||
         out.tts.provider === "gemini" ||
@@ -542,6 +545,13 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       if (autoSubmitOnPause !== undefined) next.autoSubmitOnPause = autoSubmitOnPause;
       const pauseSilenceMs = clampFinite(out.tts.pauseSilenceMs, 800, 4000);
       if (pauseSilenceMs !== undefined) next.pauseSilenceMs = Math.round(pauseSilenceMs);
+      const neuttsThreads = clampFinite(out.tts.neuttsThreads, 1, 4);
+      if (neuttsThreads !== undefined) next.neuttsThreads = Math.round(neuttsThreads);
+      const neuttsLanguage = asBoundedString(out.tts.neuttsLanguage, 16);
+      if (neuttsLanguage !== undefined) {
+        const cleanLang = neuttsLanguage.trim();
+        if (cleanLang) next.neuttsLanguage = cleanLang;
+      }
       out.tts = next;
     }
   }
@@ -2430,4 +2440,88 @@ export function validateTtsCloudSynthesizeRequest(
       ? { userConfirmedExternalSend: input.userConfirmedExternalSend }
       : {}),
   };
+}
+
+const NEUTTS_MAX_CLONE_WAV_BYTES = 20 * 1024 * 1024;
+const NEUTTS_SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const NEUTTS_ALLOWED_LANGS = new Set(["en", "en-GB", "en-US", "de", "es", "fr", "it", "ja", "ko", "pt", "zh"]);
+
+export function validateTtsNeuTtsSynthesizeRequest(
+  input: unknown,
+): TtsNeuTtsSynthesizeRequest | null {
+  if (!isPlainObject(input)) return null;
+  const requestId = asBoundedString(input.requestId, 128)?.trim();
+  const text = asBoundedString(input.text, 2_000)?.trim();
+  const voice = asBoundedString(input.voice, 64)?.trim() || "nora";
+  if (!requestId || !text) return null;
+  const rate =
+    typeof input.rate === "number" && Number.isFinite(input.rate)
+      ? Math.max(0.5, Math.min(2.0, input.rate))
+      : 1.0;
+  let language: string | undefined;
+  if (typeof input.language === "string") {
+    const trimmed = input.language.trim();
+    if (trimmed) {
+      language = NEUTTS_ALLOWED_LANGS.has(trimmed)
+        ? trimmed.split("-")[0]
+        : "en";
+    }
+  }
+  return {
+    requestId,
+    text,
+    voice,
+    rate,
+    ...(language ? { language } : {}),
+  };
+}
+
+export function validateNeuTtsCloneRequest(input: unknown): NeuTtsCloneRequest | null {
+  if (!isPlainObject(input)) return null;
+  const name = asBoundedString(input.name, 80)?.trim();
+  const transcript = asBoundedString(input.transcript, 1_000)?.trim();
+  if (!name || !transcript) return null;
+  const rawLang = asBoundedString(input.language, 16)?.trim() || "en";
+  const language = NEUTTS_ALLOWED_LANGS.has(rawLang) ? rawLang.split("-")[0] : "en";
+
+  const wavPath =
+    typeof input.wavPath === "string" && input.wavPath.trim() && input.wavPath.length <= 1024
+      ? input.wavPath.trim()
+      : undefined;
+
+  let wavBytes: Uint8Array | undefined;
+  if (input.wavBytes instanceof ArrayBuffer) {
+    wavBytes = new Uint8Array(input.wavBytes.slice(0));
+  } else if (ArrayBuffer.isView(input.wavBytes)) {
+    const view = input.wavBytes;
+    wavBytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
+  }
+  if (wavBytes && (wavBytes.byteLength < 44 || wavBytes.byteLength > NEUTTS_MAX_CLONE_WAV_BYTES)) {
+    return null;
+  }
+  if (!wavPath && !wavBytes) return null;
+
+  return {
+    name,
+    transcript,
+    language,
+    ...(wavPath ? { wavPath } : {}),
+    ...(wavBytes ? { wavBytes } : {}),
+  };
+}
+
+export function validateNeuTtsProfileRename(
+  id: unknown,
+  name: unknown,
+): { id: string; name: string } | null {
+  if (typeof id !== "string" || !NEUTTS_SAFE_PROFILE_ID_RE.test(id.trim())) return null;
+  const cleanName = asBoundedString(name, 80)?.trim();
+  if (!cleanName) return null;
+  return { id: id.trim(), name: cleanName };
+}
+
+export function validateNeuTtsProfileId(id: unknown): string | null {
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim();
+  return NEUTTS_SAFE_PROFILE_ID_RE.test(trimmed) ? trimmed : null;
 }

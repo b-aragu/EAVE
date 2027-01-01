@@ -1,0 +1,2 @@
+# Eave NeuTTS Mini 1 CPU-only runtime (no PyTorch / GPU dependencies)
+neutts>=2.1.0,<3.0.0

@@ -1,6 +1,6 @@
 /** Shared text-to-speech types, curated voice catalogs, WAV encoding, and Markdown speech preparation helpers. */
 
-export type TtsProviderId = "kokoro" | "openai" | "gemini" | "groq" | "system";
+export type TtsProviderId = "neutts" | "kokoro" | "openai" | "gemini" | "groq" | "system";
 export type CloudTtsProviderId = "openai" | "gemini" | "groq";
 
 export interface TtsSettings {
@@ -8,6 +8,7 @@ export interface TtsSettings {
   enabled: boolean;
   /**
    * Speech backend:
+   * - "neutts": Local neural NeuTTS Mini 1 GGUF (free, offline, streaming, voice cloning)
    * - "kokoro": Local neural Kokoro-82M ONNX (free, offline, natural speech on CPU)
    * - "openai": OpenAI Cloud TTS (gpt-4o-mini-tts / tts-1-hd / tts-1)
    * - "gemini": Google Gemini TTS (gemini-2.5-flash-preview-tts / pro)
@@ -33,6 +34,10 @@ export interface TtsSettings {
   autoSubmitOnPause: boolean;
   /** Pause duration in ms before automatic voice submission (800 - 4000). Default 1800. */
   pauseSilenceMs: number;
+  /** CPU threads for NeuTTS Mini 1 inference (1 - 4). Default 2. */
+  neuttsThreads?: number;
+  /** Active language code for NeuTTS Mini 1 (9 supported languages, no Swahili). Default "en". */
+  neuttsLanguage?: string;
 }
 
 export const DEFAULT_TTS_SETTINGS: TtsSettings = {
@@ -47,6 +52,8 @@ export const DEFAULT_TTS_SETTINGS: TtsSettings = {
   autoReadVoiceReplies: true,
   autoSubmitOnPause: true,
   pauseSilenceMs: 1800,
+  neuttsThreads: 2,
+  neuttsLanguage: "en",
 };
 
 export interface TtsVoiceInfo {
@@ -59,6 +66,163 @@ export interface TtsVoiceInfo {
   gender?: "Female" | "Male" | "Neutral";
   style?: string;
   quality: "neural" | "standard" | "basic";
+}
+
+export const NEUTTS_MODEL_ID = "neuphonic/neutts-mini-1";
+export const NEUTTS_APPROX_DOWNLOAD_MB = 128;
+export const NEUTTS_APPROX_RAM_GB = 0.3;
+
+export const NEUTTS_SUPPORTED_LANGUAGES: readonly {
+  code: string;
+  label: string;
+  note?: string;
+}[] = [
+  { code: "en", label: "English (US/UK)" },
+  { code: "en-GB", label: "English (UK)" },
+  { code: "de", label: "German (Deutsch)" },
+  { code: "es", label: "Spanish (Español)" },
+  { code: "fr", label: "French (Français)" },
+  { code: "it", label: "Italian (Italiano)" },
+  { code: "ja", label: "Japanese (日本語)", note: "Needs extra ~107 MB dictionary" },
+  { code: "ko", label: "Korean (한국어)" },
+  { code: "pt", label: "Portuguese (Português)" },
+  { code: "zh", label: "Chinese (中文)" },
+] as const;
+
+export const NEUTTS_BUILTIN_VOICES: readonly TtsVoiceInfo[] = [
+  // English first
+  { id: "nora", name: "Nora", label: "Nora — Natural & clear (US)", language: "en-US", languageLabel: "English (US)", accent: "American", gender: "Female", style: "Fast, natural default", quality: "neural" },
+  { id: "arthur", name: "Arthur", label: "Arthur — Warm & articulate (UK)", language: "en-GB", languageLabel: "English (UK)", accent: "British", gender: "Male", style: "Clear British narration", quality: "neural" },
+  // German
+  { id: "jonas", name: "Jonas", label: "Jonas (German)", language: "de", languageLabel: "German", gender: "Male", quality: "neural" },
+  { id: "lena", name: "Lena", label: "Lena (German)", language: "de", languageLabel: "German", gender: "Female", quality: "neural" },
+  // Spanish
+  { id: "javier", name: "Javier", label: "Javier (Spanish)", language: "es", languageLabel: "Spanish", gender: "Male", quality: "neural" },
+  { id: "valeria", name: "Valeria", label: "Valeria (Spanish)", language: "es", languageLabel: "Spanish", gender: "Female", quality: "neural" },
+  // French
+  { id: "camille", name: "Camille", label: "Camille (French)", language: "fr", languageLabel: "French", gender: "Female", quality: "neural" },
+  { id: "louis", name: "Louis", label: "Louis (French)", language: "fr", languageLabel: "French", gender: "Male", quality: "neural" },
+  { id: "elise", name: "Elise", label: "Elise (French)", language: "fr", languageLabel: "French", gender: "Female", quality: "neural" },
+  // Italian
+  { id: "giulia", name: "Giulia", label: "Giulia (Italian)", language: "it", languageLabel: "Italian", gender: "Female", quality: "neural" },
+  { id: "luca", name: "Luca", label: "Luca (Italian)", language: "it", languageLabel: "Italian", gender: "Male", quality: "neural" },
+  // Japanese
+  { id: "haruka", name: "Haruka", label: "Haruka (Japanese)", language: "ja", languageLabel: "Japanese", gender: "Female", quality: "neural" },
+  { id: "ren", name: "Ren", label: "Ren (Japanese)", language: "ja", languageLabel: "Japanese", gender: "Male", quality: "neural" },
+  // Korean
+  { id: "minji", name: "Minji", label: "Minji (Korean)", language: "ko", languageLabel: "Korean", gender: "Female", quality: "neural" },
+  { id: "junho", name: "Junho", label: "Junho (Korean)", language: "ko", languageLabel: "Korean", gender: "Male", quality: "neural" },
+  // Portuguese
+  { id: "rafael", name: "Rafael", label: "Rafael (Portuguese)", language: "pt", languageLabel: "Portuguese", gender: "Male", quality: "neural" },
+  { id: "sofia", name: "Sofia", label: "Sofia (Portuguese)", language: "pt", languageLabel: "Portuguese", gender: "Female", quality: "neural" },
+  // Chinese
+  { id: "wei", name: "Wei", label: "Wei (Chinese)", language: "zh", languageLabel: "Chinese", gender: "Male", quality: "neural" },
+  { id: "lin", name: "Lin", label: "Lin (Chinese)", language: "zh", languageLabel: "Chinese", gender: "Female", quality: "neural" },
+  { id: "jun", name: "Jun", label: "Jun (Chinese)", language: "zh", languageLabel: "Chinese", gender: "Male", quality: "neural" },
+] as const;
+
+export type NeuTtsModelState =
+  | "not-installed"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "corrupted"
+  | "runtime-missing"
+  | "unsupported-cpu"
+  | "error";
+
+export interface NeuTtsVoiceProfile {
+  id: string;
+  name: string;
+  language: string;
+  transcript: string;
+  mtvFile: string;
+  createdAt: number;
+  durationSec: number;
+  warnings: string[];
+  byteSize: number;
+}
+
+export interface NeuTtsStatus {
+  modelId: string;
+  state: NeuTtsModelState;
+  runtimeAvailable: boolean;
+  runtimeDetail: string;
+  approxDownloadMb: number;
+  approxRamGb: number;
+  downloadedBytes: number;
+  threads: number;
+  profileCount: number;
+  telemetryDisabled: boolean;
+  verifiedAt?: number | null;
+  smokeTestDurationMs?: number | null;
+  cpuProblem?: string | null;
+  missingFiles?: string[];
+  detail: string;
+  lastError?: string;
+}
+
+export interface NeuTtsInstallProgress {
+  state: "downloading" | "verifying" | "ready" | "cancelled" | "error";
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+  message: string;
+}
+
+export interface NeuTtsOperationResult {
+  ok: boolean;
+  status: NeuTtsStatus;
+  cancelled?: boolean;
+  error?: string;
+  code?: string;
+  smokeLatencyMs?: number;
+}
+
+export interface NeuTtsStreamChunk {
+  event: "audio_chunk" | "audio_done";
+  requestId: string;
+  seq?: number;
+  sampleRate?: number;
+  samples?: number;
+  pcm16B64?: string;
+  ok?: boolean;
+  cancelled?: boolean;
+  error?: string;
+  chunks?: number;
+  usedFallback?: boolean;
+  fallbackVoiceId?: string;
+  ttfaMs?: number | null;
+  durationMs?: number;
+  audioMs?: number;
+}
+
+export interface NeuTtsCloneRequest {
+  name: string;
+  transcript: string;
+  language: string;
+  /** Optional local WAV path returned by the native file picker. */
+  wavPath?: string;
+  /** Optional recorded WAV bytes from the renderer microphone recorder. */
+  wavBytes?: Uint8Array;
+}
+
+export interface NeuTtsCloneResult {
+  ok: boolean;
+  profile?: NeuTtsVoiceProfile;
+  warnings?: string[];
+  encodeDurationMs?: number;
+  error?: string;
+  code?: string;
+}
+
+export interface TtsNeuTtsSynthesizeRequest {
+  requestId: string;
+  text: string;
+  voice: string;
+  language?: string;
+  rate: number;
 }
 
 export const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
@@ -189,6 +353,8 @@ export function isPitchSupportedForTtsProvider(provider: TtsProviderId): boolean
 
 export function getDefaultVoiceForProvider(provider: TtsProviderId): string {
   switch (provider) {
+    case "neutts":
+      return "nora";
     case "kokoro":
       return "af_heart";
     case "openai":
@@ -205,6 +371,8 @@ export function getDefaultVoiceForProvider(provider: TtsProviderId): string {
 
 export function getDefaultModelForProvider(provider: TtsProviderId): string {
   switch (provider) {
+    case "neutts":
+      return NEUTTS_MODEL_ID;
     case "openai":
       return "gpt-4o-mini-tts";
     case "gemini":
@@ -222,8 +390,21 @@ export function getDefaultModelForProvider(provider: TtsProviderId): string {
 export function getVoicesForProvider(
   provider: TtsProviderId,
   systemVoices: readonly TtsVoiceInfo[] = [],
+  neuttsProfiles: readonly NeuTtsVoiceProfile[] = [],
 ): TtsVoiceInfo[] {
   switch (provider) {
+    case "neutts": {
+      const cloned: TtsVoiceInfo[] = neuttsProfiles.map((p) => ({
+        id: p.id,
+        name: p.name,
+        label: `${p.name} (Cloned · ${p.language.toUpperCase()})`,
+        language: p.language,
+        languageLabel: "Cloned Voices",
+        style: "Custom cloned voice",
+        quality: "neural",
+      }));
+      return [...cloned, ...NEUTTS_BUILTIN_VOICES];
+    }
     case "kokoro":
       return [...KOKORO_TTS_VOICES];
     case "openai":
@@ -296,6 +477,8 @@ export interface TtsStatus {
   systemQualityHint: "robotic" | "standard";
   systemVoices: TtsVoiceInfo[];
   kokoroStatus: KokoroStatus;
+  neuttsStatus?: NeuTtsStatus;
+  neuttsProfiles?: NeuTtsVoiceProfile[];
   cloudKeyConfigured: boolean;
   cloudKeysConfigured: Record<CloudTtsProviderId, boolean>;
   externalConsentAllowed: boolean;
