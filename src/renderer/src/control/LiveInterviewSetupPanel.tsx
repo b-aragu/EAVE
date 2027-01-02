@@ -26,6 +26,7 @@ import {
 } from "@shared/types";
 import { getSystemAudioCapabilities } from "../lib/audio";
 import type { LocalWhisperStatus } from "@shared/whisperModels";
+import type { TinyAsrStatus } from "@shared/tinyAsrModels";
 import type { EyeContactStateSnapshot } from "@shared/eyeContact";
 import { formatShortDate } from "../career/careerUiHelpers";
 import { CvImportModal, type CvImportCompletionResult } from "../career/CvImportModal";
@@ -168,6 +169,7 @@ export function LiveInterviewSetupPanel({
   const [savingCareer, setSavingCareer] = useState(false);
   const [sessionExternalConsent, setSessionExternalConsent] = useState(false);
   const [whisperStatus, setWhisperStatus] = useState<LocalWhisperStatus | null>(null);
+  const [tinyAsrStatus, setTinyAsrStatus] = useState<TinyAsrStatus | null>(null);
   const [sysCaps, setSysCaps] = useState<SystemAudioCapabilities | null>(null);
   const [eyeContactSnap, setEyeContactSnap] = useState<EyeContactStateSnapshot | null>(null);
   const [panelTab, setPanelTab] = useState<"setup" | "history">("setup");
@@ -198,10 +200,17 @@ export function LiveInterviewSetupPanel({
   const [dismissTick, setDismissTick] = useState(0);
 
   useEffect(() => {
-    if (settings.stt.provider !== "local-whisper") {
+    if (settings.stt.provider === "tinyasr") {
       setWhisperStatus(null);
+      window.eave?.tinyasr?.getStatus?.().then(setTinyAsrStatus).catch(() => undefined);
       return;
     }
+    if (settings.stt.provider !== "local-whisper") {
+      setWhisperStatus(null);
+      setTinyAsrStatus(null);
+      return;
+    }
+    setTinyAsrStatus(null);
     window.eave?.whisper?.getStatus?.(settings.stt.model).then(setWhisperStatus).catch(() => undefined);
   }, [settings.stt.provider, settings.stt.model, step]);
 
@@ -1402,7 +1411,23 @@ export function LiveInterviewSetupPanel({
                   </div>
 
                   <div className="flex items-center gap-3 px-4 py-3.5">
-                    {settings.stt.provider === "local-whisper" ? (
+                    {settings.stt.provider === "tinyasr" ? (
+                      tinyAsrStatus?.state === "ready" ? (
+                        <CheckCircle2
+                          size={17}
+                          strokeWidth={ICON_STROKE}
+                          className="shrink-0 text-state-success"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <AlertTriangle
+                          size={17}
+                          strokeWidth={ICON_STROKE}
+                          className="shrink-0 text-state-warning"
+                          aria-hidden="true"
+                        />
+                      )
+                    ) : settings.stt.provider === "local-whisper" ? (
                       whisperStatus?.state === "ready" ? (
                         <CheckCircle2
                           size={17}
@@ -1441,27 +1466,35 @@ export function LiveInterviewSetupPanel({
                     <div className="min-w-0 flex-1">
                       <div className="font-body-strong text-ink-primary">Speech transcription</div>
                       <div className="break-words font-caption2 leading-snug text-ink-muted">
-                        {settings.stt.provider === "local-whisper"
-                          ? whisperStatus?.state === "ready"
-                            ? `Local Whisper ready (${whisperStatus.activeModelId.split("/").pop()})`
-                            : whisperStatus
-                              ? whisperStatus.message
-                              : "Checking Local Whisper status…"
-                          : (() => {
-                              const sttLabel = getSttProviderLabel(settings.stt.provider);
-                              const sttKeyProvider = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
-                              const keyConfigured =
-                                !sttKeyProvider || Boolean(settings.apiKeyStatus[sttKeyProvider]?.configured);
-                              return keyConfigured
-                                ? `${sttLabel} fast online transcription ready`
-                                : `${sttLabel} API key needed`;
-                            })()}
+                        {settings.stt.provider === "tinyasr"
+                          ? tinyAsrStatus?.state === "ready"
+                            ? `TinyASR ready offline (${tinyAsrStatus.activeLanguage || "en"})`
+                            : tinyAsrStatus
+                              ? tinyAsrStatus.detail
+                              : "Checking TinyASR status…"
+                          : settings.stt.provider === "local-whisper"
+                            ? whisperStatus?.state === "ready"
+                              ? `Local Whisper ready (${whisperStatus.activeModelId.split("/").pop()})`
+                              : whisperStatus
+                                ? whisperStatus.message
+                                : "Checking Local Whisper status…"
+                            : (() => {
+                                const sttLabel = getSttProviderLabel(settings.stt.provider);
+                                const sttKeyProvider = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
+                                const keyConfigured =
+                                  !sttKeyProvider || Boolean(settings.apiKeyStatus[sttKeyProvider]?.configured);
+                                return keyConfigured
+                                  ? `${sttLabel} fast online transcription ready`
+                                  : `${sttLabel} API key needed`;
+                              })()}
                       </div>
                     </div>
                     <Button variant="secondary" size="xs" onClick={() => onOpenSettings("speech")}>
-                      {settings.stt.provider === "local-whisper" && whisperStatus && whisperStatus.state !== "ready"
-                        ? "Install Whisper"
-                        : "Speech settings"}
+                      {settings.stt.provider === "tinyasr" && tinyAsrStatus && tinyAsrStatus.state !== "ready"
+                        ? "Install TinyASR"
+                        : settings.stt.provider === "local-whisper" && whisperStatus && whisperStatus.state !== "ready"
+                          ? "Install Whisper"
+                          : "Speech settings"}
                     </Button>
                   </div>
 

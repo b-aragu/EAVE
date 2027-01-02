@@ -54,6 +54,10 @@ import {
   validateNeuTtsCloneRequest,
   validateNeuTtsProfileId,
   validateNeuTtsProfileRename,
+  validateTinyAsrSessionId,
+  validateTinyAsrSessionPush,
+  validateTinyAsrSessionStartRequest,
+  validateTinyAsrTranscribeRequest,
   validateTtsCloudSynthesizeRequest,
   validateTtsKokoroSynthesizeRequest,
   validateTtsNeuTtsSynthesizeRequest,
@@ -146,6 +150,10 @@ import {
   resetProviderHealthOnCredentialChange,
 } from "./diagnostics";
 import { createCloudSttCoordinator, transcribeCloud } from "./stt";
+import {
+  localTinyAsrManager,
+  registerTinyAsrUserDataDirResolver,
+} from "./stt/localTinyAsrManager";
 import { localWhisperManager, registerWhisperUserDataDirResolver } from "./stt/localWhisperManager";
 import { LinuxSystemAudioManager } from "./audio/linuxSystemAudio";
 import { mainTtsService } from "./tts";
@@ -394,6 +402,7 @@ export function registerIpc(): void {
   registerOriginalDocumentsUserDataDirResolver(() => app.getPath("userData"));
   registerConversationUserDataDirResolver(() => app.getPath("userData"));
   registerWhisperUserDataDirResolver(() => app.getPath("userData"));
+  registerTinyAsrUserDataDirResolver(() => app.getPath("userData"));
   registerKokoroUserDataDirResolver(() => app.getPath("userData"));
   registerNeuTtsUserDataDirResolver(() => app.getPath("userData"));
   // ---- settings ----
@@ -451,6 +460,9 @@ export function registerIpc(): void {
     }
     if (sanitized.tts?.neuttsThreads !== undefined) {
       void localNeuTtsManager.setThreads(sanitized.tts.neuttsThreads);
+    }
+    if (sanitized.stt?.tinyasrThreads !== undefined) {
+      void localTinyAsrManager.setThreads(sanitized.stt.tinyasrThreads);
     }
     return isOverlay ? getOverlayRendererSettings() : saved;
   });
@@ -644,6 +656,114 @@ export function registerIpc(): void {
     if (!isTrustedSender(e, ["control"])) return;
     const id = typeof requestId === "string" ? requestId.trim() : undefined;
     localWhisperManager.cancelTranscribe(id || undefined);
+  });
+
+  // ---- TinyASR local streaming & utterance STT (control window only) ----
+  ipcMain.handle(IPC.tinyasrGetStatus, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localTinyAsrManager.getStatus();
+  });
+
+  ipcMain.handle(IPC.tinyasrRefreshManifest, (e, force?: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    return localTinyAsrManager.refreshManifest(force === true);
+  });
+
+  ipcMain.handle(IPC.tinyasrInstall, (e, rawLang: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const lang = typeof rawLang === "string" && rawLang.trim() ? rawLang.trim().slice(0, 32) : "en";
+    const sender = e.sender;
+    return localTinyAsrManager.installLanguage(lang, (progress) => {
+      if (!sender.isDestroyed()) {
+        safeSendToWebContents(sender, IPC.tinyasrProgress, progress);
+      }
+    });
+  });
+
+  ipcMain.on(IPC.tinyasrCancelInstall, (e) => {
+    if (!isTrustedSender(e, ["control"])) return;
+    localTinyAsrManager.cancelInstall();
+  });
+
+  ipcMain.handle(IPC.tinyasrVerify, (e) => {
+    assertTrustedSender(e, ["control"]);
+    return localTinyAsrManager.verify();
+  });
+
+  ipcMain.handle(IPC.tinyasrDeletePack, (e, rawFile: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    if (typeof rawFile !== "string" || !rawFile.trim()) {
+      return { ok: false, error: "Invalid filename.", status: localTinyAsrManager.getStatus() };
+    }
+    return localTinyAsrManager.deleteLanguagePack(rawFile.trim());
+  });
+
+  ipcMain.handle(IPC.tinyasrTranscribe, async (e, rawReq: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateTinyAsrTranscribeRequest(rawReq);
+    if (!valid) {
+      return {
+        ok: false,
+        text: "",
+        errorCode: "invalid-audio",
+        error: "Invalid TinyASR transcription request.",
+      };
+    }
+    const sender = e.sender;
+    const controller = new AbortController();
+    const onDestroyed = (): void => controller.abort();
+    sender.once("destroyed", onDestroyed);
+    try {
+      const res = await localTinyAsrManager.transcribe(valid, controller.signal);
+      if (
+        valid.sessionGeneration !== undefined &&
+        valid.sessionGeneration < (senderSessionGeneration.get(sender.id) ?? 0)
+      ) {
+        return { ok: false, text: "", cancelled: true, errorCode: "cancelled", error: "Cancelled" };
+      }
+      return res;
+    } finally {
+      if (!sender.isDestroyed()) sender.removeListener("destroyed", onDestroyed);
+    }
+  });
+
+  ipcMain.on(IPC.tinyasrCancelTranscribe, (e, requestId?: unknown) => {
+    if (!isTrustedSender(e, ["control"])) return;
+    const id = typeof requestId === "string" ? requestId.trim() : undefined;
+    localTinyAsrManager.cancelTranscribe(id || undefined);
+  });
+
+  ipcMain.handle(IPC.tinyasrSessionStart, (e, rawReq: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateTinyAsrSessionStartRequest(rawReq);
+    if (!valid) {
+      return { ok: false, sessionId: "", error: "Invalid TinyASR session request." };
+    }
+    return localTinyAsrManager.sessionStart(valid);
+  });
+
+  ipcMain.handle(IPC.tinyasrSessionPush, (e, rawSid: unknown, rawAudio: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const valid = validateTinyAsrSessionPush(rawSid, rawAudio);
+    if (!valid) {
+      return { ok: false, sessionId: "", events: [], error: "Invalid TinyASR audio chunk." };
+    }
+    return localTinyAsrManager.sessionPush(valid.sessionId, valid.audio);
+  });
+
+  ipcMain.handle(IPC.tinyasrSessionFinish, (e, rawSid: unknown) => {
+    assertTrustedSender(e, ["control"]);
+    const sid = validateTinyAsrSessionId(rawSid);
+    if (!sid) {
+      return { ok: false, sessionId: "", events: [], error: "Invalid TinyASR session ID." };
+    }
+    return localTinyAsrManager.sessionFinish(sid);
+  });
+
+  ipcMain.on(IPC.tinyasrSessionCancel, (e, rawSid: unknown) => {
+    if (!isTrustedSender(e, ["control"])) return;
+    const sid = validateTinyAsrSessionId(rawSid);
+    if (sid) localTinyAsrManager.sessionCancel(sid);
   });
 
   // ---- native Linux system audio loopback (control window ONLY — no screen share prompt) ----
@@ -2232,6 +2352,7 @@ export function registerIpc(): void {
     abortAllActiveLlmStreams();
     await eyeContactManager.eraseLocalData();
     localWhisperManager.eraseAllModels();
+    await localTinyAsrManager.eraseAllModels();
     localKokoroManager.eraseAllModels();
     await localNeuTtsManager.eraseAllModels();
     mainTtsService.abortAll();

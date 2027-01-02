@@ -609,6 +609,7 @@ export class Pipeline {
   private async initializeAudioForCurrentSession(myGeneration: number): Promise<boolean> {
     const myAudioSeq = ++this.audioStartSeq;
     const s = this.cb.getSettings();
+    const isTinyAsr = s.stt.provider === "tinyasr";
     const isLocalWhisper = s.stt.provider === "local-whisper";
 
     const engine = this.createEngine({
@@ -672,7 +673,37 @@ export class Pipeline {
     this.engine = engine;
     this.audioActive = true;
 
-    if (isLocalWhisper) {
+    if (isTinyAsr && typeof window !== "undefined" && window.eave?.tinyasr?.getStatus) {
+      this.cb.onStatus("Checking local TinyASR model…");
+      window.eave.tinyasr
+        .getStatus()
+        .then((st) => {
+          if (
+            !this.isGenerationActive(myGeneration) ||
+            this.audioStartSeq !== myAudioSeq ||
+            this.engine !== engine
+          ) {
+            return;
+          }
+          if (st.state !== "ready") {
+            const fb = formatSttError("tinyasr", st.detail || "TinyASR language pack not installed");
+            this.cb.onFeedback?.(fb);
+            this.cb.onError(fb.message);
+            this.cb.onStatus("Audio active (TinyASR pack needed)");
+          } else {
+            this.cb.onStatus("Listening to your conversation.");
+          }
+        })
+        .catch(() => {
+          if (
+            this.isGenerationActive(myGeneration) &&
+            this.audioStartSeq === myAudioSeq &&
+            this.engine === engine
+          ) {
+            this.cb.onStatus("Listening to your conversation.");
+          }
+        });
+    } else if (isLocalWhisper) {
       this.cb.onStatus("Preparing local speech model…");
       this.warmupFn(s.stt.model || "Xenova/whisper-tiny.en")
         .then(() => {

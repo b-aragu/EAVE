@@ -53,6 +53,15 @@ import type {
   EyeContactTrainingProgress,
 } from "./eyeContact";
 import type {
+  TinyAsrInstallProgress,
+  TinyAsrOperationResult,
+  TinyAsrSessionPushResult,
+  TinyAsrSessionStartRequest,
+  TinyAsrStatus,
+  TinyAsrTranscribeRequest,
+  TinyAsrTranscribeResult,
+} from "./tinyAsrModels";
+import type {
   LocalWhisperStatus,
   WhisperInstallProgress,
   WhisperOperationResult,
@@ -167,6 +176,26 @@ export interface EaveApi {
   stt: {
     transcribe: (req: SttTranscribeRequest) => Promise<SttTranscribeResult>;
     cancel: (requestId?: string) => void;
+  };
+  tinyasr: {
+    getStatus: () => Promise<TinyAsrStatus>;
+    refreshManifest: (force?: boolean) => Promise<TinyAsrStatus>;
+    install: (langCode: string) => Promise<TinyAsrOperationResult>;
+    cancelInstall: () => void;
+    verify: () => Promise<TinyAsrOperationResult>;
+    deletePack: (fileName: string) => Promise<TinyAsrOperationResult>;
+    transcribe: (req: TinyAsrTranscribeRequest) => Promise<TinyAsrTranscribeResult>;
+    cancelTranscribe: (requestId?: string) => void;
+    sessionStart: (req: TinyAsrSessionStartRequest) => Promise<{
+      ok: boolean;
+      sessionId: string;
+      language?: string;
+      error?: string;
+    }>;
+    sessionPush: (sessionId: string, audio: Uint8Array) => Promise<TinyAsrSessionPushResult>;
+    sessionFinish: (sessionId: string) => Promise<TinyAsrSessionPushResult>;
+    sessionCancel: (sessionId: string) => void;
+    onProgress: (cb: (progress: TinyAsrInstallProgress) => void) => () => void;
   };
   whisper: {
     getStatus: (modelId?: string) => Promise<LocalWhisperStatus>;

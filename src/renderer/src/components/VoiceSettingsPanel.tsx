@@ -751,10 +751,14 @@ export function VoiceSettingsPanel({
                       <span>NeuTTS Mini 1 Offline Voice Pack</span>
                     </div>
                     <p className="font-caption1 text-ink-secondary">
-                      ~{neuttsStatus?.approxDownloadMb ?? NEUTTS_APPROX_DOWNLOAD_MB} MB one-time
-                      download · ~{neuttsStatus?.approxRamGb ?? NEUTTS_APPROX_RAM_GB} GB RAM ·
-                      streams on CPU with 20 built-in voices and local voice cloning. Telemetry is
-                      turned off.
+                      ~{neuttsStatus?.approxDownloadMb ?? NEUTTS_APPROX_DOWNLOAD_MB} MB core
+                      download (~47 MB voice cloning encoder downloaded only when cloning) · ~
+                      {neuttsStatus?.approxRamGb ?? NEUTTS_APPROX_RAM_GB} GB RAM · streams on CPU
+                      with 20 built-in voices. Telemetry is turned off.
+                    </p>
+                    <p className="font-caption2 text-ink-muted">
+                      Voice encoder:{" "}
+                      {neuttsStatus?.voiceEncoderInstalled ? "Installed offline" : "Downloads on demand when cloning"}
                     </p>
                   </div>
                   <span className="font-caption2 text-ink-muted shrink-0">
@@ -1507,6 +1511,18 @@ export function VoiceSettingsPanel({
                   hideLabel
                   checked={ttsCfg.autoRead}
                   onChange={(v) => void savePatch({ tts: { autoRead: v } })}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Stream Live Interview answers aloud"
+                description="Off by default. When enabled, reads Live Interview answers sentence-by-sentence as they generate, pausing immediately when you or the interviewer speak."
+              >
+                <Switch
+                  label="Stream Live Interview answers aloud"
+                  hideLabel
+                  checked={ttsCfg.autoReadLiveInterview === true}
+                  onChange={(v) => void savePatch({ tts: { autoReadLiveInterview: v } })}
                 />
               </SettingRow>
             </>

@@ -111,6 +111,7 @@ export interface LiveAudioSegmentDiagnostic {
 }
 
 export type SttProviderId =
+  | "tinyasr" // Default: managed Rust TinyASR native sidecar — offline, streaming, no key
   | "local-whisper" // in-renderer, transformers.js (Whisper) — private, no key
   | "groq" // Groq whisper-large-v3-turbo — ultra-fast cloud
   | "nvidia" // NVIDIA Build Parakeet ASR via NVCF — reuses NVIDIA key
@@ -119,7 +120,7 @@ export type SttProviderId =
   | "gemini" // Google Gemini audio transcription (reuses Gemini key)
   | "openai"; // OpenAI audio/transcriptions (gpt-4o-mini-transcribe / whisper-1)
 
-export type CloudSttProviderId = Exclude<SttProviderId, "local-whisper">;
+export type CloudSttProviderId = Exclude<SttProviderId, "tinyasr" | "local-whisper">;
 
 export type ApiKeyProvider =
   | "anthropic"
@@ -258,10 +259,18 @@ export interface AppearanceSettings {
 
 export interface SttSettings {
   provider: SttProviderId;
-  /** Model id, meaning depends on provider (e.g. "onnx-community/whisper-base"). */
+  /** Model id, meaning depends on provider (e.g. "tinyasr-v10" or "Xenova/whisper-tiny.en"). */
   model: string;
   /** BCP-47-ish language hint, or "auto". */
   language: string;
+  /** CPU threads for TinyASR inference (1 - 4). Default 2. */
+  tinyasrThreads?: number;
+  /** Last reliably detected TinyASR language used as fallback. */
+  tinyasrLastLanguage?: string;
+  /** Selected script/dialect variant per base language code (e.g. { uz: "uz-Cyrl" }). */
+  tinyasrVariants?: Record<string, string>;
+  /** Explicit user opt-in before ever falling back to a cloud STT provider on local failure. Default false. */
+  allowCloudFallback?: boolean;
 }
 
 export interface LlmSettings {
@@ -413,6 +422,7 @@ export interface Settings {
   };
   workspace?: WorkspaceSettings;
   privacySchemaVersion?: number;
+  speechStackSchemaVersion?: number;
 }
 
 /** Safe subset of Settings exposed to renderer windows (raw API keys never leave main). */
@@ -686,6 +696,7 @@ export const LLM_MODEL_SUGGESTIONS: Record<LlmProviderId, string[]> = {
 };
 
 export const STT_DEFAULT_MODELS: Record<SttProviderId, string> = {
+  tinyasr: "tinyasr-v10",
   "local-whisper": "Xenova/whisper-tiny.en",
   groq: "whisper-large-v3-turbo",
   nvidia: "nvidia/parakeet-tdt-0.6b-v2",
@@ -696,6 +707,7 @@ export const STT_DEFAULT_MODELS: Record<SttProviderId, string> = {
 };
 
 export const STT_MODEL_SUGGESTIONS: Record<SttProviderId, string[]> = {
+  tinyasr: ["tinyasr-v10"],
   "local-whisper": [
     "Xenova/whisper-tiny.en",
     "Xenova/whisper-tiny",
@@ -734,6 +746,16 @@ export const CLOUD_STT_PROVIDERS: readonly CloudSttProviderId[] = [
 ];
 
 export const STT_PROVIDER_CATALOG: Record<SttProviderId, SttProviderMeta> = {
+  tinyasr: {
+    id: "tinyasr",
+    label: "TinyASR (On-Device)",
+    shortLabel: "TinyASR",
+    speedTag: "Offline · Streaming CPU",
+    description: "Default lightweight quantized Rust ASR with Silero VAD, TinyLID auto-detection, and streaming partials — zero API key.",
+    apiKeyProvider: null,
+    sharedWithLlm: false,
+    isLocal: true,
+  },
   groq: {
     id: "groq",
     label: "Groq Cloud",
@@ -829,8 +851,12 @@ export function isCloudSttProvider(value: unknown): value is CloudSttProviderId 
   );
 }
 
+export function isLocalSttProvider(value: unknown): value is "tinyasr" | "local-whisper" {
+  return value === "tinyasr" || value === "local-whisper";
+}
+
 export function isValidSttProvider(value: unknown): value is SttProviderId {
-  return value === "local-whisper" || isCloudSttProvider(value);
+  return isLocalSttProvider(value) || isCloudSttProvider(value);
 }
 
 export function getSttProviderLabel(provider: SttProviderId): string {

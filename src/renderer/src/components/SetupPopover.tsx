@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { LocalWhisperStatus } from "@shared/whisperModels";
+import type { TinyAsrStatus } from "@shared/tinyAsrModels";
 import { getSttProviderLabel, STT_PROVIDER_CATALOG } from "@shared/types";
 import { formatAudioFeedback } from "@shared/feedback";
 import { AudioProbe, formatAudioError } from "../lib/audio";
@@ -51,12 +52,17 @@ export function SetupPopover({
   const [testingMic, setTestingMic] = useState(false);
   const [testingSystem, setTestingSystem] = useState(false);
   const [whisperStatus, setWhisperStatus] = useState<LocalWhisperStatus | null>(null);
+  const [tinyAsrStatus, setTinyAsrStatus] = useState<TinyAsrStatus | null>(null);
   const micProbeRef = useRef<AudioProbe | null>(null);
   const systemProbeRef = useRef<AudioProbe | null>(null);
 
   useEffect(() => {
-    if (!open || settings?.stt.provider !== "local-whisper") return;
-    window.eave?.whisper?.getStatus?.(settings.stt.model).then(setWhisperStatus).catch(() => undefined);
+    if (!open) return;
+    if (settings?.stt.provider === "tinyasr") {
+      window.eave?.tinyasr?.getStatus?.().then(setTinyAsrStatus).catch(() => undefined);
+    } else if (settings?.stt.provider === "local-whisper") {
+      window.eave?.whisper?.getStatus?.(settings.stt.model).then(setWhisperStatus).catch(() => undefined);
+    }
   }, [open, settings?.stt.provider, settings?.stt.model]);
 
   const stopAllProbes = (): void => {
@@ -451,41 +457,55 @@ export function SetupPopover({
         <div className="flex items-center gap-3">
           <RowStatusIcon
             status={
-              settings.stt.provider === "local-whisper"
-                ? whisperStatus?.state === "ready"
+              settings.stt.provider === "tinyasr"
+                ? tinyAsrStatus?.state === "ready"
                   ? "ready"
-                  : whisperStatus
+                  : tinyAsrStatus
                     ? "needs-attention"
                     : "not-configured"
-                : (() => {
-                    const keyP = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
-                    return !keyP || settings.apiKeyStatus[keyP]?.configured
-                      ? "ready"
-                      : "needs-attention";
-                  })()
+                : settings.stt.provider === "local-whisper"
+                  ? whisperStatus?.state === "ready"
+                    ? "ready"
+                    : whisperStatus
+                      ? "needs-attention"
+                      : "not-configured"
+                  : (() => {
+                      const keyP = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
+                      return !keyP || settings.apiKeyStatus[keyP]?.configured
+                        ? "ready"
+                        : "needs-attention";
+                    })()
             }
           />
           <div className="min-w-0 flex-1">
             <div className="font-caption1 font-medium text-ink-primary">Transcription</div>
             <div className="truncate font-caption2 text-ink-secondary">
-              {settings.stt.provider === "local-whisper"
-                ? whisperStatus?.state === "ready"
-                  ? `Local Whisper ready (${whisperStatus.activeModelId.split("/").pop()})`
-                  : whisperStatus?.state === "corrupted"
-                    ? "Local Whisper needs repair"
-                    : whisperStatus?.runtimeAvailable === false
-                      ? "Local Whisper runtime unavailable"
-                      : whisperStatus
-                        ? "Local Whisper not installed"
-                        : "Local Whisper"
-                : (() => {
-                    const sttLabel = getSttProviderLabel(settings.stt.provider);
-                    const keyP = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
-                    const configured = !keyP || Boolean(settings.apiKeyStatus[keyP]?.configured);
-                    return configured
-                      ? `${sttLabel} online transcription ready`
-                      : `${sttLabel} API key needed`;
-                  })()}
+              {settings.stt.provider === "tinyasr"
+                ? tinyAsrStatus?.state === "ready"
+                  ? `TinyASR ready offline (${tinyAsrStatus.activeLanguage || "en"})`
+                  : tinyAsrStatus?.runtimeAvailable === false
+                    ? "TinyASR sidecar not built"
+                    : tinyAsrStatus
+                      ? "TinyASR language pack not installed"
+                      : "TinyASR (offline)"
+                : settings.stt.provider === "local-whisper"
+                  ? whisperStatus?.state === "ready"
+                    ? `Local Whisper ready (${whisperStatus.activeModelId.split("/").pop()})`
+                    : whisperStatus?.state === "corrupted"
+                      ? "Local Whisper needs repair"
+                      : whisperStatus?.runtimeAvailable === false
+                        ? "Local Whisper runtime unavailable"
+                        : whisperStatus
+                          ? "Local Whisper not installed"
+                          : "Local Whisper"
+                  : (() => {
+                      const sttLabel = getSttProviderLabel(settings.stt.provider);
+                      const keyP = STT_PROVIDER_CATALOG[settings.stt.provider]?.apiKeyProvider;
+                      const configured = !keyP || Boolean(settings.apiKeyStatus[keyP]?.configured);
+                      return configured
+                        ? `${sttLabel} online transcription ready`
+                        : `${sttLabel} API key needed`;
+                    })()}
             </div>
           </div>
           <Button
@@ -498,7 +518,8 @@ export function SetupPopover({
               onOpenSettings("speech");
             }}
           >
-            {settings.stt.provider === "local-whisper" && whisperStatus && whisperStatus.state !== "ready"
+            {(settings.stt.provider === "tinyasr" && tinyAsrStatus && tinyAsrStatus.state !== "ready") ||
+            (settings.stt.provider === "local-whisper" && whisperStatus && whisperStatus.state !== "ready")
               ? "Install"
               : "Configure"}
           </Button>

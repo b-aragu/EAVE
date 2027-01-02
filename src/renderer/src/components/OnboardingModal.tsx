@@ -18,6 +18,7 @@ import { feedback } from "../lib/feedbackService";
 import { isAiReady } from "../lib/readiness";
 import { useStore } from "../store";
 import { AudioCheck } from "./AudioCheck";
+import { TinyAsrSetupCard } from "./TinyAsrSetupCard";
 import { WhisperSetupCard } from "./WhisperSetupCard";
 import { EaveMark } from "./EaveBrand";
 import { Check, CheckCircle2, Cpu, Eye, EyeOff, ICON_STROKE, Mic, Zap } from "./icons";
@@ -266,8 +267,8 @@ export function OnboardingModal({ open, onClose }: Props): JSX.Element | null {
     setSttMode(mode);
     setSttKeyError(null);
     if (mode === "local") {
-      if (settings.stt.provider !== "local-whisper") {
-        await handleSelectSttProvider("local-whisper");
+      if (settings.stt.provider !== "tinyasr") {
+        await handleSelectSttProvider("tinyasr");
       }
       return;
     }
@@ -743,12 +744,18 @@ export function OnboardingModal({ open, onClose }: Props): JSX.Element | null {
                   </div>
                 )}
               </div>
-            ) : (
+            ) : settings.stt.provider === "local-whisper" ? (
               <WhisperSetupCard
                 settings={settings}
                 onSettingsUpdated={setSettings}
                 compact
                 onStatusChange={setWhisperStatus}
+              />
+            ) : (
+              <TinyAsrSetupCard
+                settings={settings}
+                onSettingsUpdated={setSettings}
+                compact
               />
             )}
 

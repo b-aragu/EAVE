@@ -7,6 +7,7 @@ import {
   type SttTranscribeResult,
 } from "../../../shared/types";
 import { encodeWav16 } from "./audioUtils";
+import { localTinyAsrTranscribeDetailed } from "./localTinyAsrClient";
 import { localWhisperTranscribe } from "./localWhisperClient";
 
 export interface TranscribeUtteranceMeta {
@@ -37,6 +38,13 @@ export async function transcribeUtteranceDetailed(
   }
 
   const { provider, model, language } = settings.stt;
+
+  if (provider === "tinyasr") {
+    return localTinyAsrTranscribeDetailed(samples16k, language || "auto", signal, {
+      ...meta,
+      fallbackLanguage: settings.stt.tinyasrLastLanguage,
+    });
+  }
 
   if (provider === "local-whisper") {
     const text = await localWhisperTranscribe(

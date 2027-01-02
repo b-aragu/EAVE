@@ -16,7 +16,7 @@ import { safeDeepMerge } from "@shared/ipcValidation";
 import { migratePrivacySettings, PRIVACY_SCHEMA_VERSION } from "@shared/privacyStatus";
 import { DEFAULT_WORKSPACE_SETTINGS, migrateWorkspaceSettings } from "@shared/workspace";
 import { NVIDIA_NIM_DEFAULT_BASE_URL } from "@shared/providers";
-import { DEFAULT_TTS_SETTINGS } from "@shared/tts";
+import { DEFAULT_TTS_SETTINGS, NEUTTS_MODEL_ID } from "@shared/tts";
 import {
   DEFAULT_EYE_CONTACT_SETTINGS,
   normalizeEyeContactSettings,
@@ -50,11 +50,15 @@ const LEGACY_MODEL_MIGRATIONS: Record<string, string> = {
   "claude-opus-5": "claude-opus-4-5-20251101",
 };
 
+export const SPEECH_STACK_SCHEMA_VERSION = 1;
+
 export const DEFAULT_SETTINGS: Settings = {
   stt: {
-    provider: "local-whisper",
-    model: STT_DEFAULT_MODELS["local-whisper"],
+    provider: "tinyasr",
+    model: STT_DEFAULT_MODELS.tinyasr,
     language: "auto",
+    tinyasrThreads: 2,
+    allowCloudFallback: false,
   },
   llm: {
     provider: "anthropic",
@@ -114,6 +118,7 @@ export const DEFAULT_SETTINGS: Settings = {
   },
   workspace: { ...DEFAULT_WORKSPACE_SETTINGS },
   privacySchemaVersion: PRIVACY_SCHEMA_VERSION,
+  speechStackSchemaVersion: SPEECH_STACK_SCHEMA_VERSION,
 };
 
 interface PersistedSettings extends Omit<Settings, "apiKeys"> {
@@ -295,10 +300,31 @@ export function getSettings(): Settings {
     if (merged.llm.model in LEGACY_MODEL_MIGRATIONS) {
       merged.llm.model = LEGACY_MODEL_MIGRATIONS[merged.llm.model];
     }
-    // Auto-migrate dropped "webspeech" STT provider to local-whisper.
+    // Auto-migrate dropped "webspeech" STT provider to TinyASR.
     if ((merged.stt.provider as string) === "webspeech") {
-      merged.stt.provider = "local-whisper";
-      merged.stt.model = STT_DEFAULT_MODELS["local-whisper"];
+      merged.stt.provider = "tinyasr";
+      merged.stt.model = STT_DEFAULT_MODELS.tinyasr;
+    }
+
+    // One-time safe migration making TinyASR + NeuTTS Mini 1 the default local speech stack.
+    // Preserves explicit cloud STT choices, Kokoro/cloud TTS choices, and ALL API keys.
+    const prevSpeechVer =
+      typeof raw.speechStackSchemaVersion === "number" ? raw.speechStackSchemaVersion : 0;
+    if (prevSpeechVer < SPEECH_STACK_SCHEMA_VERSION) {
+      if (merged.stt.provider === "local-whisper") {
+        merged.stt.provider = "tinyasr";
+        merged.stt.model = STT_DEFAULT_MODELS.tinyasr;
+        merged.stt.tinyasrThreads = merged.stt.tinyasrThreads ?? 2;
+        merged.stt.allowCloudFallback = merged.stt.allowCloudFallback ?? false;
+      }
+      if (!merged.tts) {
+        merged.tts = { ...DEFAULT_TTS_SETTINGS };
+      } else if (merged.tts.provider === "system") {
+        merged.tts.provider = "neutts";
+        merged.tts.voice = "nora";
+        merged.tts.model = NEUTTS_MODEL_ID;
+      }
+      merged.speechStackSchemaVersion = SPEECH_STACK_SCHEMA_VERSION;
     }
 
     const privacyMigrated = migratePrivacySettings(raw, merged, platformInfo);

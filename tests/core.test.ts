@@ -15,6 +15,7 @@ import "./postAuditRemediation.test";
 import "./cvManagementAndGuidedSetup.test";
 import "./workspaceSwitchingAndLifecycle.test";
 import "./voiceWhisperTts.test";
+import "./tinyAsrSpeechStack.test";
 import "./cvMarkdownLinks.test";
 import "./conversationThreads.test";
 import "./nvidiaNim.test";

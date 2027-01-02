@@ -97,11 +97,11 @@ Eave combines three integrated desktop workspaces—**Conversation**, **Live Int
     - **Backup & Sync**: Export validated local archives and restore archived CVs safely with atomic persistence (`.bak` recovery).
 - **Shared Pure-React Markdown & Math Rendering**:
   - Consistent AST-based Markdown across **Conversation**, **Floating Overlay** (compact &amp; expanded), and **Interview / Career** surfaces—supporting H1–H6 headings, wrapped prose, nested &amp; task lists, blockquotes, aligned horizontally-scrollable GFM tables, linear-time multi-language syntax-highlighted code blocks with reliable copy buttons, sanitized external links, inline/display LaTeX math formatting with currency guards, and streaming partial-token stabilization with zero `dangerouslySetInnerHTML`.
-- **Local-First & Fast Online Speech-to-Text (`Audio & Voice → Speech recognition`)**:
-  - **Local Whisper** running in a main-process Node worker via `@huggingface/transformers` + `onnxruntime-node` (CPU `q8` quantized models, default `Xenova/whisper-tiny.en` ~43 MB—no GPU or API key required) with SHA-256 verification and real ONNX smoke tests.
-  - **Fast Online STT**: **Groq** (`whisper-large-v3-turbo`), **Deepgram** (`nova-3` / `nova-2`), **Fireworks** (`whisper-v3-turbo`), **OpenAI** (`gpt-4o-transcribe` / `whisper-1`), and **Google Gemini** audio transcription for sub-second speed.
-- **Natural Read-Aloud Text-to-Speech (`Audio & Voice → Speech playback`)**:
-  - **Kokoro Neural TTS** local CPU voices alongside OS speech and optional OpenAI Cloud TTS, complete with a **Voice Catalog & Preview**, speed/pitch/volume sliders, configurable silence-detection hands-free auto-submit, **Auto-read responses**, and **Play / Pause / Resume / Stop / Replay** controls.
+- **Default Local-First Speech Stack (`Audio & Voice → Speech recognition / playback`)**:
+  - **TinyASR (Default STT)** — lightweight native Rust sidecar (`1.5 MB`, Apache-2.0, zero Python deps) running quantized `int4` models on CPU with Silero VAD, TinyLID auto-detection, TinyPar paragraphing, and streaming partials (`en-ru-uk.tzf` + helpers = **44 MB** on disk). Built with `npm run build:tinyasr`.
+  - **Optional STT Alternatives** — **Local Whisper** (`@huggingface/transformers` + `onnxruntime-node`, `Xenova/whisper-tiny.en` ~43 MB) plus fast online STT: **Groq** (`whisper-large-v3-turbo`), **NVIDIA Build** (Parakeet ASR), **Deepgram** (`nova-3`), **Fireworks** (`whisper-v3-turbo`), **OpenAI** (`gpt-4o-transcribe` / `whisper-1`), and **Google Gemini**. No silent cloud fallback.
+  - **NeuTTS Mini 1 (Default TTS)** — lightweight offline CPU-only streaming TTS (`~76 MB` core + optional `~47 MB` on-demand voice cloning encoder, 20 built-in voices across 9 languages, local `.mtv` voice cloning, telemetry hard-disabled). Also supports **Kokoro Neural TTS**, **OpenAI**, **Gemini**, **Groq Orpheus**, and OS speech.
+  - Complete **Voice Catalog & Preview**, **Voice Cloning & Saved Profiles**, speed/pitch/volume sliders, configurable silence-detection hands-free auto-submit, **Auto-read responses**, opt-in **Live Interview sentence-level streaming read-aloud**, and **Play / Pause / Resume / Stop / Replay** controls.
 - **Native Multi-Provider AI Streaming**:
   - **NVIDIA NIM** (`build.nvidia.com` dynamic model discovery, reasoning-token budget management & stream timeout resilience), **Google Gemini**, **Anthropic Claude**, **OpenAI**, **Ollama** (local or remote endpoint classification), and **OpenAI-compatible** servers (OpenRouter, LiteLLM, LM Studio).
 - **Responsive Desktop UI, Notifications & Floating Overlay**:
@@ -130,18 +130,27 @@ npm run dev
 Verification &amp; production builds:
 
 ```bash
+npm run build:tinyasr  # Build TinyASR native CPU sidecar (requires Rust stable)
 npm run typecheck      # TypeScript check (main + preload + renderer)
 npm run lint           # ESLint
-npm test               # Core unit & integration suite (193+ tests)
+npm test               # Core unit & integration suite (238+ tests)
 npm run build          # Production build (electron-vite)
 npm run package        # Build installer for current OS (electron-builder)
 ```
+
+### Third-Party Speech Licenses & Attribution
+
+- **Eave application code:** MIT License ([LICENSE](./LICENSE)).
+- **TinyASR** ([`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr)): Apache License 2.0 ([engine/tinyasr/LICENSE-TINYASR](./engine/tinyasr/LICENSE-TINYASR)).
+- **NeuTTS Mini 1** ([`neuphonic/neutts-mini-1`](https://huggingface.co/neuphonic/neutts-mini-1)): NeuTTS Open License v1.1 (free for research, non-profits, and commercial use below \$1,000,000/year annual revenue; model downloads require accepting terms on Hugging Face via `hf auth login` — Eave never stores your token). Third-party dataset/component attributions: FLEURS (CC BY 4.0), FLoRes (CC BY-SA 4.0), VCTK (CC BY 4.0), and Qwen3-TTS encoder/projections (Apache 2.0).
 
 ---
 
 ## Documentation
 
 - [Contributing Guide](./CONTRIBUTING.md)
+- [TinyASR + NeuTTS Mini 1 Default Speech Stack Report](./docs/research/tinyasr-neutts-default-speech-stack-report.md)
+- [NeuTTS Mini 1 Evaluation & Integration Report](./docs/research/neutts-mini-1-evaluation-and-integration-report.md)
 - [Overlay Architecture](./docs/overlay-architecture.md)
 - [Screen-Capture Privacy Audit](./docs/screen-capture-privacy-audit.md)
 - [Privacy Review (Phase 1 &amp; 2)](./docs/privacy-review-phase1-2.md)

@@ -1400,7 +1400,7 @@ export function evaluateCloudSttExternalConsent(
   career: CareerProfileUnion | null,
   req?: { userConfirmedExternalSend?: boolean },
 ): ExternalConsentEvaluation {
-  if (settings.stt.provider === "local-whisper") {
+  if (settings.stt.provider === "tinyasr" || settings.stt.provider === "local-whisper") {
     return { action: "allow" };
   }
   if (!career || career.contextSettings.allowExternalAiProcessing || req?.userConfirmedExternalSend) {
@@ -1410,12 +1410,12 @@ export function evaluateCloudSttExternalConsent(
     action: "block",
     reason: "external-consent-disabled",
     message:
-      "External AI processing is off. Enable External AI processing in Career Memory / Settings or switch transcription to Local Whisper before sending audio to cloud STT.",
+      "External AI processing is off. Enable External AI processing in Career Memory / Settings or switch transcription to TinyASR before sending audio to cloud STT.",
   };
 }
 
 /**
- * Evaluates whether Cloud Text-to-Speech (`openai`) is permitted to transmit
+ * Evaluates whether Cloud Text-to-Speech (`openai`, `gemini`, `groq`) is permitted to transmit
  * text off-device under external AI consent settings.
  */
 export function evaluateCloudTtsExternalConsent(
@@ -1423,8 +1423,8 @@ export function evaluateCloudTtsExternalConsent(
   career: CareerProfileUnion | null,
   req?: { userConfirmedExternalSend?: boolean },
 ): ExternalConsentEvaluation {
-  const provider = settings.tts?.provider ?? "system";
-  if (provider === "system" || provider === "kokoro") {
+  const provider = settings.tts?.provider ?? "neutts";
+  if (provider === "neutts" || provider === "system" || provider === "kokoro") {
     return { action: "allow" };
   }
   if (!career || career.contextSettings.allowExternalAiProcessing || req?.userConfirmedExternalSend) {

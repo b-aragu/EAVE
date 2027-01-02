@@ -31,9 +31,22 @@ export const IPC = {
   diagnosticsCancelBenchmark: "diagnostics:cancel-benchmark",
   diagnosticsUpdated: "diagnostics:updated",
 
-  // stt (cloud & local Whisper lifecycle)
+  // stt (cloud, TinyASR native sidecar, & local Whisper lifecycle)
   sttTranscribe: "stt:transcribe",
   sttCancel: "stt:cancel",
+  tinyasrGetStatus: "tinyasr:get-status",
+  tinyasrRefreshManifest: "tinyasr:refresh-manifest",
+  tinyasrInstall: "tinyasr:install",
+  tinyasrCancelInstall: "tinyasr:cancel-install",
+  tinyasrVerify: "tinyasr:verify",
+  tinyasrDeletePack: "tinyasr:delete-pack",
+  tinyasrProgress: "tinyasr:progress",
+  tinyasrTranscribe: "tinyasr:transcribe",
+  tinyasrCancelTranscribe: "tinyasr:cancel-transcribe",
+  tinyasrSessionStart: "tinyasr:session-start",
+  tinyasrSessionPush: "tinyasr:session-push",
+  tinyasrSessionFinish: "tinyasr:session-finish",
+  tinyasrSessionCancel: "tinyasr:session-cancel",
   whisperGetStatus: "whisper:get-status",
   whisperInstall: "whisper:install",
   whisperCancelInstall: "whisper:cancel-install",

@@ -33,8 +33,8 @@ const PROFILES_FILE = "profiles.json";
 const REQUIRED_MODEL_FILES = [
   "neutts-backbone-q8_0.gguf",
   "neutts-decoder-q8_0.gguf",
-  "neutts-voice-encoder-q8_0.gguf",
 ] as const;
+const VOICE_ENCODER_FILE = "neutts-voice-encoder-q8_0.gguf";
 const SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const DEFAULT_CMD_TIMEOUT_MS = 60_000;
 const INSTALL_CMD_TIMEOUT_MS = 12 * 60 * 1000;
@@ -115,7 +115,7 @@ function measureFilesBytes(dir: string): { present: boolean; missing: string[]; 
       missing.push(fname);
     }
   }
-  for (const opt of ["config.json", "LICENSE", "SHA256SUMS"]) {
+  for (const opt of [VOICE_ENCODER_FILE, "config.json", "LICENSE", "SHA256SUMS"]) {
     const full = join(dir, opt);
     if (existsSync(full)) {
       try {
@@ -354,6 +354,7 @@ export class LocalNeuTtsManager {
       downloadedBytes: files.totalBytes,
       threads,
       profileCount: profiles.length,
+      voiceEncoderInstalled: existsSync(join(modelsDir, VOICE_ENCODER_FILE)),
       telemetryDisabled: true,
       verifiedAt: manifest?.verifiedAt ?? null,
       smokeTestDurationMs: manifest?.smokeTestDurationMs ?? null,

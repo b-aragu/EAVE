@@ -550,6 +550,10 @@ export function classifySttError(
   if (opts.missingKey) return "missing-key";
 
   const raw = sanitizeErrorText(err);
+  if (provider === "tinyasr") {
+    if (/not installed|no tinyasr language pack|download it/i.test(raw)) return "missing-key";
+    if (/not built|sidecar|binary|runtime-missing/i.test(raw)) return "server";
+  }
   if (provider === "local-whisper") {
     if (/not installed|model.*missing|install.*whisper/i.test(raw)) return "missing-key";
     if (/corrupt|checksum|integrity|runtime|onnx/i.test(raw)) return "server";
@@ -609,6 +613,17 @@ export function formatSttError(
   });
 
   if (opts.missingKey || category === "missing-key") {
+    if (provider === "tinyasr") {
+      return {
+        dedupeKey: "stt:tinyasr:missing",
+        tone: "warning",
+        title: "TinyASR language pack not installed",
+        message:
+          "Download a TinyASR language pack (~34 MB + ~6 MB helpers) in Speech settings for fast offline recognition, or choose an optional cloud provider.",
+        blocking: true,
+        action: { label: "Install TinyASR", kind: "open-speech-settings" },
+      };
+    }
     if (provider === "local-whisper") {
       return {
         dedupeKey: "stt:local-whisper:missing",
@@ -636,6 +651,30 @@ export function formatSttError(
       tone: "warning",
       title: `${label} upload paused by privacy setting`,
       message: `External AI speech processing is disabled for this session. Enable external AI processing or switch to offline Local Whisper.`,
+      blocking: true,
+      action: { label: "Speech settings", kind: "open-speech-settings" },
+    };
+  }
+
+  if (provider === "tinyasr") {
+    if (/not built|sidecar|binary|runtime/i.test(raw)) {
+      return {
+        dedupeKey: "stt:tinyasr:runtime",
+        tone: "error",
+        title: "TinyASR runtime unavailable",
+        message:
+          "The local TinyASR native sidecar is missing. Run `npm run build:tinyasr` or switch to Local Whisper or a cloud provider in Speech settings.",
+        blocking: true,
+        action: { label: "Speech settings", kind: "open-speech-settings" },
+      };
+    }
+    return {
+      dedupeKey: "stt:tinyasr",
+      tone: "error",
+      title: "TinyASR transcription failed",
+      message:
+        raw ||
+        "Eave couldn't run local TinyASR transcription. Check Speech settings to verify your installed pack.",
       blocking: true,
       action: { label: "Speech settings", kind: "open-speech-settings" },
     };

@@ -55,8 +55,8 @@ MANIFEST_FILE = "manifest.json"
 REQUIRED_MODEL_FILES = (
     "neutts-backbone-q8_0.gguf",
     "neutts-decoder-q8_0.gguf",
-    "neutts-voice-encoder-q8_0.gguf",
 )
+VOICE_ENCODER_FILE = "neutts-voice-encoder-q8_0.gguf"
 OPTIONAL_MODEL_FILES = (
     "config.json",
     "LICENSE",
@@ -262,6 +262,10 @@ class NeuTtsEngineService:
         self._profiles_path = self.voices_dir / PROFILES_FILE
         self._shutdown_requested = False
 
+    def _voice_encoder_present(self) -> bool:
+        p = self.models_dir / VOICE_ENCODER_FILE
+        return p.is_file() and p.stat().st_size >= 1024
+
     def _models_present(self) -> tuple[bool, list[str], int]:
         missing: list[str] = []
         total_bytes = 0
@@ -271,11 +275,60 @@ class NeuTtsEngineService:
                 missing.append(fname)
             else:
                 total_bytes += p.stat().st_size
+        enc_p = self.models_dir / VOICE_ENCODER_FILE
+        if enc_p.is_file():
+            total_bytes += enc_p.stat().st_size
         for fname in OPTIONAL_MODEL_FILES:
             p = self.models_dir / fname
             if p.is_file():
                 total_bytes += p.stat().st_size
         return (len(missing) == 0, missing, total_bytes)
+
+    def _ensure_voice_encoder_downloaded(self) -> None:
+        if self._voice_encoder_present():
+            return
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        os.environ["NEUTTS_TELEMETRY"] = "0"
+        os.environ["DO_NOT_TRACK"] = "1"
+        from huggingface_hub import hf_hub_download
+
+        _emit(
+            {
+                "event": "install_progress",
+                "state": "downloading",
+                "progressPct": 15,
+                "downloadedBytes": 0,
+                "totalBytes": 49 * 1024 * 1024,
+                "currentFile": VOICE_ENCODER_FILE,
+                "message": "Downloading voice cloning encoder (~47 MB, one-time)...",
+            }
+        )
+        try:
+            cached = Path(hf_hub_download(repo_id=MODEL_ID, filename=VOICE_ENCODER_FILE))
+            target = self.models_dir / VOICE_ENCODER_FILE
+            tmp = self.models_dir / f".tmp-{VOICE_ENCODER_FILE}"
+            shutil.copyfile(cached, tmp)
+            sums = _parse_sha256sums(self.models_dir / "SHA256SUMS")
+            expected = sums.get(VOICE_ENCODER_FILE)
+            if expected and _sha256_file(tmp) != expected:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError("Checksum mismatch for voice encoder.")
+            os.replace(tmp, target)
+            _emit(
+                {
+                    "event": "install_progress",
+                    "state": "ready",
+                    "progressPct": 100,
+                    "downloadedBytes": target.stat().st_size,
+                    "totalBytes": target.stat().st_size,
+                    "message": "Voice cloning encoder ready offline.",
+                }
+            )
+        finally:
+            os.environ["HF_HUB_OFFLINE"] = "1"
 
     def _read_manifest(self) -> dict[str, Any] | None:
         p = self.models_dir / MANIFEST_FILE
@@ -445,6 +498,7 @@ class NeuTtsEngineService:
             "cpuProblem": cpu_issue,
             "modelLoaded": self._model is not None,
             "profileCount": len(profiles),
+            "voiceEncoderInstalled": self._voice_encoder_present(),
             "telemetryDisabled": True,
             "detail": detail,
         }
@@ -880,6 +934,7 @@ class NeuTtsEngineService:
         t0 = time.monotonic()
         caught_warnings: list[str] = []
         try:
+            self._ensure_voice_encoder_downloaded()
             model = self._ensure_model(allow_offline=True)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")

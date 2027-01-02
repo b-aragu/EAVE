@@ -41,6 +41,7 @@ import { resolveConversationPersona } from "@shared/workspace";
 import {
   type TtsStatus,
 } from "@shared/tts";
+import type { TinyAsrStatus } from "@shared/tinyAsrModels";
 import { useStore } from "../store";
 import { feedback } from "../lib/feedbackService";
 import { createSyntheticTestWav } from "../lib/stt";
@@ -57,6 +58,7 @@ import { AudioCheck } from "../components/AudioCheck";
 import { SecureKeyField } from "../components/SecureKeyField";
 import { VoiceSettingsPanel } from "../components/VoiceSettingsPanel";
 import { EyeContactSettingsPanel } from "../components/EyeContactSettingsPanel";
+import { TinyAsrSetupCard } from "../components/TinyAsrSetupCard";
 import { WhisperSetupCard } from "../components/WhisperSetupCard";
 import { HowEaveWorks } from "../components/HowEaveWorks";
 import {
@@ -245,6 +247,7 @@ export function SettingsPanel({
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [privacyStatus, setPrivacyStatus] = useState<PrivacyRuntimeStatus | null>(null);
   const [ttsStatus, setTtsStatus] = useState<TtsStatus | null>(null);
+  const [tinyAsrStatus, setTinyAsrStatus] = useState<TinyAsrStatus | null>(null);
   const ttsPlayback = useTtsPlayback();
 
   useEffect(() => {
@@ -1201,10 +1204,16 @@ export function SettingsPanel({
                 note: string;
               }> = [
                 {
+                  id: "tinyasr",
+                  badge: "Default · Offline",
+                  speed: "Streaming CPU",
+                  note: "Lightweight quantized Rust ASR with Silero VAD & TinyLID — no API key",
+                },
+                {
                   id: "groq",
-                  badge: "Recommended · Free",
+                  badge: "Cloud · Free",
                   speed: "~200 ms",
-                  note: "Whisper Large V3 Turbo · best speed & free quota",
+                  note: "Whisper Large V3 Turbo · best cloud speed & free quota",
                 },
                 {
                   id: "nvidia",
@@ -1346,14 +1355,20 @@ export function SettingsPanel({
                         />
                       )}
 
-                      {sttProvider === "local-whisper" ? (
+                      {sttProvider === "tinyasr" ? (
+                        <TinyAsrSetupCard
+                          settings={settings}
+                          onSettingsUpdated={setSettings}
+                          onStatusChange={setTinyAsrStatus}
+                        />
+                      ) : sttProvider === "local-whisper" ? (
                         <>
                           <WhisperSetupCard settings={settings} onSettingsUpdated={setSettings} />
                           <Notice
                             tone="info"
                             compact
-                            title="Need faster transcription?"
-                            message="Local Whisper runs on your laptop CPU and can take several seconds per utterance. Switch to Groq, NVIDIA Build (Parakeet), Deepgram, Fireworks AI, Google Gemini, or OpenAI above for fast online speed."
+                            title="Need faster on-device transcription?"
+                            message="TinyASR runs as a lightweight native Rust sidecar with streaming partials, Silero VAD, and lower CPU usage than Whisper. Or switch to Groq, NVIDIA Build (Parakeet), Deepgram, Fireworks AI, Google Gemini, or OpenAI above."
                           />
                         </>
                       ) : (
@@ -1514,17 +1529,92 @@ export function SettingsPanel({
                     </div>
                   </SettingGroup>
 
-                  <SettingGroup title="Hands-free dictation &amp; read-aloud">
-                    <div className="flex flex-wrap items-center justify-between gap-3 py-3">
-                      <p className="min-w-0 flex-1 font-caption1 text-ink-secondary">
-                        Configure pause-detection timing, neural reading voices, and automatic spoken replies.
-                      </p>
-                      <Button variant="secondary" size="sm" onClick={() => setSection("tts")}>
-                        <Volume2 size={13} strokeWidth={ICON_STROKE} />
-                        <span>Voice &amp; read-aloud settings</span>
-                      </Button>
+                  <SettingGroup title="Advanced speech settings">
+                    <div className="space-y-4 py-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Field
+                          label={`TinyASR CPU threads (${settings.stt.tinyasrThreads ?? 2})`}
+                          hint="Default 2 threads leaves headroom for Live Interview and Eye Contact."
+                        >
+                          <input
+                            type="range"
+                            aria-label="TinyASR CPU threads"
+                            min={1}
+                            max={4}
+                            step={1}
+                            value={settings.stt.tinyasrThreads ?? 2}
+                            onChange={(e) =>
+                              void savePatch({ stt: { tinyasrThreads: parseInt(e.target.value, 10) } })
+                            }
+                            className={`h-1.5 w-full cursor-pointer appearance-none rounded-full bg-bg-elevated accent-accent ${FOCUS_RING}`}
+                          />
+                        </Field>
+                        <Field
+                          label={`NeuTTS CPU threads (${settings.tts?.neuttsThreads ?? 2})`}
+                          hint="Default 2 threads prevents hyperthread contention on dual-core CPUs."
+                        >
+                          <input
+                            type="range"
+                            aria-label="NeuTTS CPU threads"
+                            min={1}
+                            max={4}
+                            step={1}
+                            value={settings.tts?.neuttsThreads ?? 2}
+                            onChange={(e) =>
+                              void savePatch({ tts: { neuttsThreads: parseInt(e.target.value, 10) } })
+                            }
+                            className={`h-1.5 w-full cursor-pointer appearance-none rounded-full bg-bg-elevated accent-accent ${FOCUS_RING}`}
+                          />
+                        </Field>
+                      </div>
+
+                      <div className="rounded-lg border border-line-subtle bg-bg-subtle px-3 py-2 font-caption2 text-ink-secondary space-y-1">
+                        <div>
+                          <span className="text-ink-muted">TinyASR models: </span>
+                          <span className="font-mono break-all">
+                            {tinyAsrStatus?.modelsDir || "App data directory / models / tinyasr"}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-ink-muted">NeuTTS models: </span>
+                          <span className="font-mono break-all">
+                            App data directory / models / neutts (voices stored locally)
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-caption1 font-medium text-ink-primary">
+                            Allow optional cloud STT fallback
+                          </div>
+                          <p className="font-caption2 text-ink-muted">
+                            Off by default. Eave never silently sends microphone or call audio to a
+                            cloud provider when local recognition fails.
+                          </p>
+                        </div>
+                        <Switch
+                          label="Allow optional cloud STT fallback"
+                          hideLabel
+                          checked={settings.stt.allowCloudFallback === true}
+                          onChange={(v) => void savePatch({ stt: { allowCloudFallback: v } })}
+                        />
+                      </div>
                     </div>
                   </SettingGroup>
+
+                  <div className="pt-2">
+                    <VoiceSettingsPanel
+                      settings={settings}
+                      ttsStatus={ttsStatus}
+                      ttsPlayback={ttsPlayback}
+                      savingConsent={savingSttConsent}
+                      onEnableExternalAi={enableExternalAiForStt}
+                      onRefreshStatus={refreshTtsStatus}
+                      onSettingsUpdated={setSettings}
+                      savePatch={savePatch}
+                    />
+                  </div>
                 </SectionShell>
               );
             })()}

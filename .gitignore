@@ -17,5 +17,10 @@ engine/neutts/.venv/
 **/__pycache__/
 *.py[cod]
 
+# Embedded TinyASR Rust build artifacts & compiled sidecar binary
+engine/tinyasr/target/
+engine/tinyasr/bin/
+engine/tinyasr/.upstream/
+
 # User data written at runtime
 keet-data/

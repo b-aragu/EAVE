@@ -70,6 +70,10 @@ import {
   type WhisperTranscribeRequest,
 } from "./whisperModels";
 import type {
+  TinyAsrSessionStartRequest,
+  TinyAsrTranscribeRequest,
+} from "./tinyAsrModels";
+import type {
   CloudTtsProviderId,
   NeuTtsCloneRequest,
   TtsCloudSynthesizeRequest,
@@ -101,6 +105,7 @@ const ALLOWED_SETTINGS_TOP_KEYS = new Set([
   "onboarding",
   "workspace",
   "privacySchemaVersion",
+  "speechStackSchemaVersion",
 ]);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -207,6 +212,12 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
     else out.privacySchemaVersion = Math.trunc(v);
   }
 
+  if (out.speechStackSchemaVersion !== undefined) {
+    const v = clampFinite(out.speechStackSchemaVersion, 0, 1000);
+    if (v === undefined) delete out.speechStackSchemaVersion;
+    else out.speechStackSchemaVersion = Math.trunc(v);
+  }
+
   if (out.profileSchemaVersion !== undefined) {
     const v = clampFinite(out.profileSchemaVersion, 0, 1000);
     if (v === undefined) delete out.profileSchemaVersion;
@@ -225,6 +236,21 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       if (model !== undefined) next.model = model;
       const language = asBoundedString(out.stt.language, 32);
       if (language !== undefined) next.language = language;
+      const tinyasrThreads = clampFinite(out.stt.tinyasrThreads, 1, 4);
+      if (tinyasrThreads !== undefined) next.tinyasrThreads = Math.round(tinyasrThreads);
+      const tinyasrLastLanguage = asBoundedString(out.stt.tinyasrLastLanguage, 32);
+      if (tinyasrLastLanguage !== undefined) next.tinyasrLastLanguage = tinyasrLastLanguage.trim();
+      const allowCloudFallback = asBoolean(out.stt.allowCloudFallback);
+      if (allowCloudFallback !== undefined) next.allowCloudFallback = allowCloudFallback;
+      if (isPlainObject(out.stt.tinyasrVariants)) {
+        const variants: Record<string, string> = {};
+        for (const [k, v] of Object.entries(out.stt.tinyasrVariants)) {
+          if (typeof k === "string" && k.length <= 16 && typeof v === "string" && v.length <= 32) {
+            variants[k.trim().toLowerCase()] = v.trim();
+          }
+        }
+        next.tinyasrVariants = variants;
+      }
       out.stt = next;
     }
   }
@@ -541,6 +567,8 @@ export function sanitizeSettingsPatch(input: unknown): SettingsPatch {
       if (autoRead !== undefined) next.autoRead = autoRead;
       const autoReadVoiceReplies = asBoolean(out.tts.autoReadVoiceReplies);
       if (autoReadVoiceReplies !== undefined) next.autoReadVoiceReplies = autoReadVoiceReplies;
+      const autoReadLiveInterview = asBoolean(out.tts.autoReadLiveInterview);
+      if (autoReadLiveInterview !== undefined) next.autoReadLiveInterview = autoReadLiveInterview;
       const autoSubmitOnPause = asBoolean(out.tts.autoSubmitOnPause);
       if (autoSubmitOnPause !== undefined) next.autoSubmitOnPause = autoSubmitOnPause;
       const pauseSilenceMs = clampFinite(out.tts.pauseSilenceMs, 800, 4000);
@@ -2524,4 +2552,111 @@ export function validateNeuTtsProfileId(id: unknown): string | null {
   if (typeof id !== "string") return null;
   const trimmed = id.trim();
   return NEUTTS_SAFE_PROFILE_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+const TINYASR_MAX_AUDIO_BYTES = 24 * 1024 * 1024;
+const TINYASR_SAFE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+
+export function validateTinyAsrTranscribeRequest(input: unknown): TinyAsrTranscribeRequest | null {
+  if (!isPlainObject(input)) return null;
+  let audio: Uint8Array | undefined;
+  if (input.audio instanceof ArrayBuffer) {
+    audio = new Uint8Array(input.audio.slice(0));
+  } else if (ArrayBuffer.isView(input.audio)) {
+    const view = input.audio;
+    audio = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
+  }
+  if (
+    !audio ||
+    audio.byteLength < 4 ||
+    audio.byteLength % 4 !== 0 ||
+    audio.byteLength > TINYASR_MAX_AUDIO_BYTES
+  ) {
+    return null;
+  }
+  const language = asBoundedString(input.language, 32)?.trim() || "auto";
+  const fallbackLanguage = asBoundedString(input.fallbackLanguage, 32)?.trim();
+  const requestId = asBoundedString(input.requestId, 128)?.trim();
+  const beam = clampFinite(input.beam, 1, 8);
+  const candidates = Array.isArray(input.candidates)
+    ? input.candidates
+        .filter((c): c is string => typeof c === "string" && c.trim().length > 0 && c.length <= 32)
+        .slice(0, 64)
+        .map((c) => c.trim())
+    : undefined;
+  const contextPhrases = Array.isArray(input.contextPhrases)
+    ? input.contextPhrases
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0 && p.length <= 80)
+        .slice(0, 32)
+        .map((p) => p.trim())
+    : undefined;
+  const sessionGeneration =
+    input.sessionGeneration !== undefined
+      ? validateSessionGeneration(input.sessionGeneration) ?? undefined
+      : undefined;
+
+  return {
+    audio,
+    language,
+    ...(fallbackLanguage ? { fallbackLanguage } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(beam !== undefined ? { beam: Math.round(beam) } : {}),
+    ...(candidates && candidates.length > 0 ? { candidates } : {}),
+    ...(contextPhrases && contextPhrases.length > 0 ? { contextPhrases } : {}),
+    ...(sessionGeneration !== undefined ? { sessionGeneration } : {}),
+  };
+}
+
+export function validateTinyAsrSessionStartRequest(
+  input: unknown,
+): TinyAsrSessionStartRequest | null {
+  if (!isPlainObject(input)) return null;
+  const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+  if (!sessionId || !TINYASR_SAFE_SESSION_ID_RE.test(sessionId)) return null;
+  const language = asBoundedString(input.language, 32)?.trim() || "auto";
+  const lowCpu = typeof input.lowCpu === "boolean" ? input.lowCpu : undefined;
+  const beam = clampFinite(input.beam, 1, 8);
+  const contextPhrases = Array.isArray(input.contextPhrases)
+    ? input.contextPhrases
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0 && p.length <= 80)
+        .slice(0, 32)
+        .map((p) => p.trim())
+    : undefined;
+  return {
+    sessionId,
+    language,
+    ...(lowCpu !== undefined ? { lowCpu } : {}),
+    ...(beam !== undefined ? { beam: Math.round(beam) } : {}),
+    ...(contextPhrases && contextPhrases.length > 0 ? { contextPhrases } : {}),
+  };
+}
+
+export function validateTinyAsrSessionPush(
+  sessionId: unknown,
+  rawAudio: unknown,
+): { sessionId: string; audio: Uint8Array } | null {
+  const sid = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!sid || !TINYASR_SAFE_SESSION_ID_RE.test(sid)) return null;
+  let audio: Uint8Array | undefined;
+  if (rawAudio instanceof ArrayBuffer) {
+    audio = new Uint8Array(rawAudio.slice(0));
+  } else if (ArrayBuffer.isView(rawAudio)) {
+    const view = rawAudio;
+    audio = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
+  }
+  if (
+    !audio ||
+    audio.byteLength < 4 ||
+    audio.byteLength % 4 !== 0 ||
+    audio.byteLength > TINYASR_MAX_AUDIO_BYTES
+  ) {
+    return null;
+  }
+  return { sessionId: sid, audio };
+}
+
+export function validateTinyAsrSessionId(sessionId: unknown): string | null {
+  if (typeof sessionId !== "string") return null;
+  const sid = sessionId.trim();
+  return TINYASR_SAFE_SESSION_ID_RE.test(sid) ? sid : null;
 }

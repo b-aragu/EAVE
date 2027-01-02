@@ -497,7 +497,11 @@ test("TTS helpers & TtsController: long Markdown preparation, chunking without t
     },
   });
 
-  const settings = makeRendererSettings();
+  const baseSettings = makeRendererSettings();
+  const settings: RendererSettings = {
+    ...baseSettings,
+    tts: { ...DEFAULT_TTS_SETTINGS, provider: "system" },
+  };
   const playPromise = controller.play("ans-1", "First sentence. Second sentence.", settings);
   assert.equal(controller.getSnapshot().activeId, "ans-1");
   assert.equal(controller.getSnapshot().status, "playing");

@@ -30,6 +30,8 @@ export interface TtsSettings {
   autoRead: boolean;
   /** Automatically read AI answers & feedback aloud for voice-submitted turns. Default true. */
   autoReadVoiceReplies: boolean;
+  /** Opt-in: stream generated Live Interview answers aloud sentence-by-sentence. Default false. */
+  autoReadLiveInterview?: boolean;
   /** Automatically submit microphone dictation after a natural speaking pause. Default true. */
   autoSubmitOnPause: boolean;
   /** Pause duration in ms before automatic voice submission (800 - 4000). Default 1800. */
@@ -42,14 +44,15 @@ export interface TtsSettings {
 
 export const DEFAULT_TTS_SETTINGS: TtsSettings = {
   enabled: true,
-  provider: "system",
-  voice: "",
-  model: "gpt-4o-mini-tts",
+  provider: "neutts",
+  voice: "nora",
+  model: "neuphonic/neutts-mini-1",
   rate: 1.0,
   pitch: 1.0,
   volume: 1.0,
   autoRead: false,
   autoReadVoiceReplies: true,
+  autoReadLiveInterview: false,
   autoSubmitOnPause: true,
   pauseSilenceMs: 1800,
   neuttsThreads: 2,
@@ -69,7 +72,8 @@ export interface TtsVoiceInfo {
 }
 
 export const NEUTTS_MODEL_ID = "neuphonic/neutts-mini-1";
-export const NEUTTS_APPROX_DOWNLOAD_MB = 128;
+export const NEUTTS_APPROX_DOWNLOAD_MB = 76;
+export const NEUTTS_ENCODER_DOWNLOAD_MB = 47;
 export const NEUTTS_APPROX_RAM_GB = 0.3;
 
 export const NEUTTS_SUPPORTED_LANGUAGES: readonly {
@@ -153,6 +157,7 @@ export interface NeuTtsStatus {
   downloadedBytes: number;
   threads: number;
   profileCount: number;
+  voiceEncoderInstalled?: boolean;
   telemetryDisabled: boolean;
   verifiedAt?: number | null;
   smokeTestDurationMs?: number | null;

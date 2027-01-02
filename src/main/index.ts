@@ -18,6 +18,11 @@ import {
   registerNeuTtsEnvResolvers,
   registerNeuTtsUserDataDirResolver,
 } from "./tts/localNeuTtsManager";
+import {
+  localTinyAsrManager,
+  registerTinyAsrEnvResolvers,
+  registerTinyAsrUserDataDirResolver,
+} from "./stt/localTinyAsrManager";
 import { getSettings, saveSettings } from "./settings";
 import { DEFAULT_EYE_CONTACT_SETTINGS } from "@shared/eyeContact";
 import { recoverActiveSessionsInStore } from "./careerStore";
@@ -232,6 +237,11 @@ function bootstrap(): void {
     isPackaged: () => app.isPackaged,
     resourcesPath: () => process.resourcesPath,
   });
+  registerTinyAsrUserDataDirResolver(() => app.getPath("userData"));
+  registerTinyAsrEnvResolvers({
+    isPackaged: () => app.isPackaged,
+    resourcesPath: () => process.resourcesPath,
+  });
   registerEyeContactSettingsHooks({
     getSettings: () => getSettings().eyeContact ?? DEFAULT_EYE_CONTACT_SETTINGS,
     saveSettings: (patch) => {
@@ -293,12 +303,18 @@ if (!gotLock) {
 
   app.on("before-quit", (event) => {
     markAppQuitting();
-    if (!asyncQuitHandled && (eyeContactManager.isRunning() || localNeuTtsManager.isRunning())) {
+    if (
+      !asyncQuitHandled &&
+      (eyeContactManager.isRunning() ||
+        localNeuTtsManager.isRunning() ||
+        localTinyAsrManager.isRunning())
+    ) {
       event.preventDefault();
       asyncQuitHandled = true;
       void Promise.allSettled([
         eyeContactManager.shutdown(),
         localNeuTtsManager.shutdown(),
+        localTinyAsrManager.shutdown(),
       ]).finally(() => {
         app.quit();
       });
@@ -315,6 +331,7 @@ if (!gotLock) {
     abortAllActiveLlmStreams();
     eyeContactManager.forceKillSync();
     localNeuTtsManager.forceKillSync();
+    localTinyAsrManager.forceKillSync();
     powerMonitor.removeListener("resume", onPowerResumeOrUnlock);
     powerMonitor.removeListener("unlock-screen", onPowerResumeOrUnlock);
     globalShortcut.unregisterAll();

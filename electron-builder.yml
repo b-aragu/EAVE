@@ -32,6 +32,12 @@ extraResources:
       - "!.venv/**"
       - "!**/__pycache__/**"
       - "!**/*.pyc"
+  - from: engine/tinyasr/bin
+    to: tinyasr/bin
+    filter:
+      - "**/*"
+  - from: engine/tinyasr/LICENSE-TINYASR
+    to: tinyasr/LICENSE-TINYASR
 mac:
   category: public.app-category.productivity
   icon: build/icon.icns

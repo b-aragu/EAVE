@@ -8,6 +8,11 @@ import type {
   EaveApi,
 } from "@shared/api";
 import type {
+  TinyAsrInstallProgress,
+  TinyAsrSessionStartRequest,
+  TinyAsrTranscribeRequest,
+} from "@shared/tinyAsrModels";
+import type {
   WhisperInstallProgress,
   WhisperTranscribeRequest,
 } from "@shared/whisperModels";
@@ -68,6 +73,24 @@ const api: EaveApi = {
   stt: {
     transcribe: (req: SttTranscribeRequest) => ipcRenderer.invoke(IPC.sttTranscribe, req),
     cancel: (requestId?: string) => ipcRenderer.send(IPC.sttCancel, requestId),
+  },
+  tinyasr: {
+    getStatus: () => ipcRenderer.invoke(IPC.tinyasrGetStatus),
+    refreshManifest: (force?: boolean) => ipcRenderer.invoke(IPC.tinyasrRefreshManifest, force),
+    install: (langCode: string) => ipcRenderer.invoke(IPC.tinyasrInstall, langCode),
+    cancelInstall: () => ipcRenderer.send(IPC.tinyasrCancelInstall),
+    verify: () => ipcRenderer.invoke(IPC.tinyasrVerify),
+    deletePack: (fileName: string) => ipcRenderer.invoke(IPC.tinyasrDeletePack, fileName),
+    transcribe: (req: TinyAsrTranscribeRequest) => ipcRenderer.invoke(IPC.tinyasrTranscribe, req),
+    cancelTranscribe: (requestId?: string) =>
+      ipcRenderer.send(IPC.tinyasrCancelTranscribe, requestId),
+    sessionStart: (req: TinyAsrSessionStartRequest) =>
+      ipcRenderer.invoke(IPC.tinyasrSessionStart, req),
+    sessionPush: (sessionId: string, audio: Uint8Array) =>
+      ipcRenderer.invoke(IPC.tinyasrSessionPush, sessionId, audio),
+    sessionFinish: (sessionId: string) => ipcRenderer.invoke(IPC.tinyasrSessionFinish, sessionId),
+    sessionCancel: (sessionId: string) => ipcRenderer.send(IPC.tinyasrSessionCancel, sessionId),
+    onProgress: (cb) => subscribe<TinyAsrInstallProgress>(IPC.tinyasrProgress, cb),
   },
   whisper: {
     getStatus: (modelId?: string) => ipcRenderer.invoke(IPC.whisperGetStatus, modelId),

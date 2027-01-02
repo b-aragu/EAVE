@@ -168,6 +168,16 @@ export class TtsController {
   private streamNextStartTime = 0;
   private paused = false;
 
+  // Incremental sentence-level streaming answer queue (Live Interview low-latency read-aloud).
+  private liveStreamId: string | null = null;
+  private liveStreamSeq = 0;
+  private liveStreamBuffer = "";
+  private liveStreamQueue: string[] = [];
+  private liveStreamEnded = false;
+  private liveStreamPumping = false;
+  private liveStreamSettings: RendererSettings | null = null;
+  private liveStreamSessionKey: string | null = null;
+
   private readonly customBridge?: TtsBackendBridge | null;
   private readonly createAudioFn?: (url: string) => HTMLAudioElement;
 
@@ -312,6 +322,12 @@ export class TtsController {
     this.playSeq += 1;
     this.paused = false;
     this.chunks = [];
+    this.liveStreamId = null;
+    this.liveStreamSeq += 1;
+    this.liveStreamBuffer = "";
+    this.liveStreamQueue = [];
+    this.liveStreamEnded = true;
+    this.liveStreamPumping = false;
     if (this.activeRawText) {
       this.lastSpokenText = this.activeRawText;
       this.lastEndedAt = Date.now();
@@ -343,6 +359,119 @@ export class TtsController {
     if (this.activeSessionKey && this.activeSessionKey === sessionKey) {
       this.stop();
     }
+  }
+
+  /**
+   * Begins an incremental sentence-level streaming read-aloud session (used in Live Interview).
+   * Audio synthesis starts as soon as the first complete sentence arrives from the LLM instead
+   * of waiting for the entire answer to finish generating.
+   */
+  startStreamingAnswer(
+    id: string,
+    settings: RendererSettings | null,
+    opts?: { sessionKey?: string },
+  ): void {
+    this.stop();
+    const ttsCfg: TtsSettings = { ...DEFAULT_TTS_SETTINGS, ...(settings?.tts ?? {}) };
+    if (!ttsCfg.enabled) return;
+
+    this.liveStreamSeq += 1;
+    this.liveStreamId = id;
+    this.liveStreamBuffer = "";
+    this.liveStreamQueue = [];
+    this.liveStreamEnded = false;
+    this.liveStreamPumping = false;
+    this.liveStreamSettings = settings;
+    this.liveStreamSessionKey = opts?.sessionKey ?? null;
+    this.activeProvider = ttsCfg.provider;
+    this.activeSettings = settings;
+    this.activeSessionKey = opts?.sessionKey ?? null;
+    this.activeRawText = "";
+    this.setSnapshot({
+      activeId: id,
+      status: "loading",
+      chunkIndex: 0,
+      totalChunks: 0,
+      error: null,
+      errorAction: undefined,
+      fallbackNotice: null,
+      isPreview: false,
+    });
+  }
+
+  /** Appends an LLM text delta to the active streaming answer and flushes completed sentences. */
+  pushStreamingDelta(id: string, delta: string): void {
+    if (!delta || this.liveStreamId !== id || this.liveStreamEnded) return;
+    this.liveStreamBuffer += delta;
+    this.activeRawText += delta;
+
+    // Extract complete sentences (min ~24 chars before flushing to avoid choppy fragments).
+    while (this.liveStreamBuffer.length >= 24) {
+      const match = this.liveStreamBuffer.match(/^([\s\S]{20,}?[.!?]+(?:\s+|\n+))/);
+      if (!match) break;
+      const rawSentence = match[1];
+      this.liveStreamBuffer = this.liveStreamBuffer.slice(rawSentence.length);
+      const clean = prepareTextForSpeech(rawSentence);
+      if (clean) {
+        this.liveStreamQueue.push(clean);
+      }
+    }
+    this.pumpLiveStreamQueue(this.liveStreamSeq);
+  }
+
+  /** Flushes any trailing incomplete sentence once LLM generation finishes. */
+  finishStreamingAnswer(id: string): void {
+    if (this.liveStreamId !== id) return;
+    this.liveStreamEnded = true;
+    const tail = prepareTextForSpeech(this.liveStreamBuffer);
+    this.liveStreamBuffer = "";
+    if (tail) {
+      this.liveStreamQueue.push(tail);
+    }
+    this.pumpLiveStreamQueue(this.liveStreamSeq);
+  }
+
+  private pumpLiveStreamQueue(streamSeq: number): void {
+    if (this.liveStreamPumping || this.liveStreamSeq !== streamSeq || !this.liveStreamId) return;
+    const nextSentence = this.liveStreamQueue.shift();
+    if (!nextSentence) {
+      if (this.liveStreamEnded && this.liveStreamSeq === streamSeq) {
+        this.liveStreamId = null;
+        this.activeSessionKey = null;
+        this.setSnapshot({
+          activeId: null,
+          status: "idle",
+          chunkIndex: 0,
+          totalChunks: 0,
+          error: null,
+          errorAction: undefined,
+          fallbackNotice: null,
+          isPreview: false,
+        });
+      }
+      return;
+    }
+
+    this.liveStreamPumping = true;
+    const activeId = this.liveStreamId;
+    const settings = this.liveStreamSettings;
+    const sessionKey = this.liveStreamSessionKey ?? undefined;
+    const myPlaySeq = ++this.playSeq;
+    const ttsCfg: TtsSettings = { ...DEFAULT_TTS_SETTINGS, ...(settings?.tts ?? {}) };
+    this.chunks = [nextSentence];
+    this.activeProvider = ttsCfg.provider;
+    this.activeSettings = settings;
+    this.activeSessionKey = sessionKey ?? null;
+
+    void this.runFromChunk(myPlaySeq, activeId, 0)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.liveStreamSeq !== streamSeq) return;
+        this.liveStreamPumping = false;
+        if (this.liveStreamQueue.length > 0 || this.liveStreamEnded) {
+          this.pumpLiveStreamQueue(streamSeq);
+        }
+      });
   }
 
   async play(

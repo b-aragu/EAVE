@@ -682,12 +682,25 @@ export function ControlApp(): JSX.Element {
       },
       onRemoveTranscript: (segmentId) => st().removeTranscriptBySegmentId(segmentId),
       onActiveQuestionChange: (q) => {
+        // Stop any active Live Interview read-aloud immediately when a new interviewer question arrives.
+        if (q?.text && q.id !== st().activeQuestionId) {
+          ttsController.stop();
+        }
         st().setActiveQuestionSnapshot(q);
         if (q?.text) {
           setLastFocus(q.text);
         }
       },
-      onLevel: (speaker, level) => st().setAudioLevel(speaker, level),
+      onLevel: (speaker, level) => {
+        st().setAudioLevel(speaker, level);
+        // Avoid talking over the user when they begin speaking into the microphone during Live Interview.
+        if (speaker === "you" && level > (st().settings?.capture?.vadThreshold ?? 0.015) * 1.8) {
+          const snap = ttsController.getSnapshot();
+          if (snap.activeId?.startsWith("live:stream:") && (snap.status === "playing" || snap.status === "loading")) {
+            ttsController.stop();
+          }
+        }
+      },
       onChannelStatus: (status) => st().setAudioChannelStatus(status),
       onSegmentDiagnosticsChange: (diagnostics, counts) =>
         st().setSegmentDiagnostics([...diagnostics], counts),
@@ -720,11 +733,39 @@ export function ControlApp(): JSX.Element {
           focusRole: meta.focusRole,
           focusSource: meta.focusSource,
         });
+        if (
+          curSettings?.tts?.enabled &&
+          curSettings.tts.autoReadLiveInterview === true &&
+          resolveActiveWorkspace(curSettings) === "live-interview" &&
+          !st().activeInterviewSession
+        ) {
+          ttsController.startStreamingAnswer(
+            `live:stream:${meta.sessionGeneration}:${meta.questionId || "q"}`,
+            curSettings,
+            { sessionKey: meta.sessionId },
+          );
+        }
       },
-      onAnswerDelta: (d, gen) => st().appendAnswer(d, gen),
+      onAnswerDelta: (d, gen) => {
+        st().appendAnswer(d, gen);
+        if (gen === st().sessionGeneration) {
+          const activeTtsId = ttsController.getSnapshot().activeId;
+          if (activeTtsId?.startsWith(`live:stream:${gen}:`)) {
+            ttsController.pushStreamingDelta(activeTtsId, d);
+          }
+        }
+      },
       onAnswerDone: (meta) => {
         st().endAnswer(meta.sessionGeneration, { succeeded: meta.succeeded });
         if (meta.sessionGeneration !== st().sessionGeneration) return;
+        const activeTtsId = ttsController.getSnapshot().activeId;
+        if (activeTtsId?.startsWith(`live:stream:${meta.sessionGeneration}:`)) {
+          if (meta.succeeded) {
+            ttsController.finishStreamingAnswer(activeTtsId);
+          } else {
+            ttsController.stop();
+          }
+        }
         if (meta.contextStatus) {
           st().setLastContextStatus(meta.contextStatus);
         }
@@ -751,6 +792,10 @@ export function ControlApp(): JSX.Element {
       },
       onAnswerCancel: (meta) => {
         st().cancelAnswer(meta.sessionGeneration);
+        const activeTtsId = ttsController.getSnapshot().activeId;
+        if (activeTtsId?.startsWith(`live:stream:${meta.sessionGeneration}:`)) {
+          ttsController.stop();
+        }
       },
     });
     pipelineRef.current = pipeline;

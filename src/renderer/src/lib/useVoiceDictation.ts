@@ -8,6 +8,7 @@ import {
 } from "../../../shared/types";
 import { useStore } from "../store";
 import { transcribeUtterance } from "./stt";
+import { startTinyAsrStreamSession, type TinyAsrLiveStreamHandle } from "./localTinyAsrClient";
 import { ttsController } from "./ttsController";
 import {
   DEFAULT_PAUSE_SILENCE_MS,
@@ -62,6 +63,8 @@ export function useVoiceDictation(opts: {
   const abortRef = useRef<AbortController | null>(null);
   const partialAbortRef = useRef<AbortController | null>(null);
   const partialInFlightRef = useRef(false);
+  const tinyAsrStreamRef = useRef<TinyAsrLiveStreamHandle | null>(null);
+  const tinyAsrPushedSamplesRef = useRef(0);
   const finalizingRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -147,6 +150,9 @@ export function useVoiceDictation(opts: {
       partialAbortRef.current?.abort();
       partialAbortRef.current = null;
       partialInFlightRef.current = false;
+      tinyAsrStreamRef.current?.cancel();
+      tinyAsrStreamRef.current = null;
+      tinyAsrPushedSamplesRef.current = 0;
 
       const samples16k = ctrl.stop();
       controllerRef.current = null;
@@ -259,6 +265,28 @@ export function useVoiceDictation(opts: {
     }
 
     if (
+      curSettings.stt.provider === "tinyasr" &&
+      typeof window !== "undefined" &&
+      window.eave?.tinyasr?.getStatus
+    ) {
+      try {
+        const tinyStatus = await window.eave.tinyasr.getStatus();
+        if (tinyStatus.state !== "ready") {
+          setError({
+            message:
+              tinyStatus.state === "not-installed"
+                ? "TinyASR language pack is not installed yet. Download English (~34 MB) in Speech settings before dictating."
+                : tinyStatus.detail || "TinyASR is not ready yet.",
+            actionKind: "open-speech-settings",
+          });
+          return;
+        }
+      } catch {
+        // Proceed cleanly; transcribe call reports specific error if bridge fails.
+      }
+    }
+
+    if (
       curSettings.stt.provider === "local-whisper" &&
       typeof window !== "undefined" &&
       window.eave?.whisper?.getStatus
@@ -316,15 +344,46 @@ export function useVoiceDictation(opts: {
         setPauseProgress(nextPauseProgress);
       },
       onPartialAudioReady: (samples16k) => {
-        // Show non-blocking live preview on fast Cloud STT; skip on CPU Local Whisper to avoid contending with final inference.
         const latestSettings = settingsRef.current;
         if (
           !latestSettings ||
-          !isCloudSttProvider(latestSettings.stt.provider) ||
           partialInFlightRef.current ||
           finalizingRef.current ||
           controllerRef.current !== ctrl
         ) {
+          return;
+        }
+        // Live streaming partials on CPU TinyASR (replaces uncommitted open+tail; never duplicates).
+        if (latestSettings.stt.provider === "tinyasr") {
+          const prevLen = tinyAsrPushedSamplesRef.current;
+          if (samples16k.length <= prevLen) return;
+          const delta = samples16k.subarray(prevLen);
+          tinyAsrPushedSamplesRef.current = samples16k.length;
+          partialInFlightRef.current = true;
+          void (async () => {
+            try {
+              if (!tinyAsrStreamRef.current) {
+                tinyAsrStreamRef.current = await startTinyAsrStreamSession({
+                  language: latestSettings.stt.language || "auto",
+                  lowCpu: true,
+                });
+              }
+              const handle = tinyAsrStreamRef.current;
+              if (!handle || controllerRef.current !== ctrl || finalizingRef.current) return;
+              const out = await handle.push(delta);
+              if (controllerRef.current === ctrl && scopeKeyRef.current === capturedScopeKey && out.fullText) {
+                setPartialTranscript(out.fullText);
+              }
+            } catch {
+              // Non-fatal: final full-context transcription runs on stop/pause.
+            } finally {
+              partialInFlightRef.current = false;
+            }
+          })();
+          return;
+        }
+        // Show non-blocking live preview on fast Cloud STT; skip on CPU Local Whisper.
+        if (!isCloudSttProvider(latestSettings.stt.provider)) {
           return;
         }
         partialInFlightRef.current = true;
